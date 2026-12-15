@@ -16,8 +16,8 @@ from cocomem.settings import DaemonSettings, SettingsError, load_settings
 
 _INSTRUCTIONS = (
     "Search and read the history of past coding-agent sessions on this machine "
-    "(Claude Code, Codex, Gemini CLI, opencode, Cursor), including earlier turns of the "
-    "current session.\n"
+    "(Claude Code, Codex, Gemini CLI, opencode, Cursor, Antigravity), including earlier turns "
+    "of the current session.\n"
     "Use it when earlier work may hold the answer: the user's earlier instructions and "
     "preferences, why a file was changed, how something was fixed before, what the user "
     "asked or decided earlier, which commands work in this project.\n"

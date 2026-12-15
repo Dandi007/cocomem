@@ -8,16 +8,14 @@ its description tells the agent when to use cocomem.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import Any
 
-from cocomem.integrations._files import IntegrationError, dump_json, read_text, write_text
+from cocomem.integrations import _mcp_json
+from cocomem.integrations._files import read_text, write_text
 from cocomem.integrations.claude_code import skill_text
 
-SERVER_NAME = "cocomem"
-SERVER = {"command": "cocomem", "args": ["mcp"]}
-_RECORD_VERSION = 1
+SERVER_NAME = _mcp_json.SERVER_NAME
+SERVER = _mcp_json.SERVER
 
 
 def cursor_home() -> Path:
@@ -43,80 +41,29 @@ def _record_path(folder: Path) -> Path:
     return folder / "skills" / "cocomem" / "install.json"
 
 
-def _load_mcp(path: Path) -> tuple[str | None, dict[str, Any]]:
-    text = read_text(path)
-    if text is None or not text.strip():
-        return text, {}
-    try:
-        data = json.loads(text)
-    except ValueError as e:
-        raise IntegrationError(f"{path} is not valid JSON ({e}); nothing was changed") from e
-    if not isinstance(data, dict):
-        raise IntegrationError(f"{path} does not hold a JSON object; nothing was changed")
-    servers = data.get("mcpServers")
-    if servers is not None and not isinstance(servers, dict):
-        raise IntegrationError(f"{path}: mcpServers is not an object; nothing was changed")
-    return text, data
-
-
-def _load_record(folder: Path) -> dict[str, bool]:
-    try:
-        data = json.loads(_record_path(folder).read_text(encoding="utf-8"))
-        created = data["created"]
-        return {key: created.get(key) is True for key in ("file", "servers_key", "server")}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {"file": False, "servers_key": False, "server": False}
-
-
 def install(folder: Path) -> list[str]:
     """Add the MCP server and write the skill. Safe to run twice. Returns what it did."""
     done: list[str] = []
-    mcp = _mcp_path(folder)
-    text, data = _load_mcp(mcp)  # raises before anything is written
-    record = _load_record(folder)
-    servers = data.get("mcpServers")
-    if isinstance(servers, dict) and SERVER_NAME in servers:
-        if not record["server"]:
-            done.append(f"{mcp} already has an mcpServers.{SERVER_NAME} entry; left as it is")
-    else:
-        record = {
-            "file": text is None or not text.strip(),
-            "servers_key": servers is None,
-            "server": True,
-        }
-        data.setdefault("mcpServers", {})[SERVER_NAME] = dict(SERVER)
-        write_text(mcp, dump_json(data, text))
-        done.append(f"added the MCP server to {mcp}")
+    # Raises before anything is written.
+    created, line = _mcp_json.add_server(
+        _mcp_path(folder), _mcp_json.load_record(_record_path(folder))
+    )
+    if line is not None:
+        done.append(line)
     skill = _skill_path(folder)
     if read_text(skill) != skill_text():
         write_text(skill, skill_text())
         done.append(f"wrote {skill}")
-    payload = {"version": _RECORD_VERSION, "created": record}
-    record_text = json.dumps(payload, indent=2) + "\n"
-    if read_text(_record_path(folder)) != record_text:
-        write_text(_record_path(folder), record_text)
+    _mcp_json.write_record(_record_path(folder), created)
     return done
 
 
 def uninstall(folder: Path) -> list[str]:
     """Remove what install added: the server entry it made, and the skill."""
     done: list[str] = []
-    mcp = _mcp_path(folder)
-    record = _load_record(folder)
-    text, data = _load_mcp(mcp)
-    servers = data.get("mcpServers")
-    if record["server"] and isinstance(servers, dict) and SERVER_NAME in servers:
-        if servers[SERVER_NAME] != SERVER:
-            done.append(f"the {SERVER_NAME} entry in {mcp} was edited; remove it by hand")
-        else:
-            del servers[SERVER_NAME]
-            if not servers and record["servers_key"]:
-                del data["mcpServers"]
-            if not data and record["file"]:
-                mcp.unlink()
-            else:
-                write_text(mcp, dump_json(data, text))
-            done.append(f"removed the MCP server from {mcp}")
+    line = _mcp_json.remove_server(_mcp_path(folder), _mcp_json.load_record(_record_path(folder)))
+    if line is not None:
+        done.append(line)
     skill = _skill_path(folder)
     if skill.exists():
         skill.unlink()
@@ -130,9 +77,4 @@ def uninstall(folder: Path) -> list[str]:
 
 
 def is_installed(folder: Path) -> bool:
-    try:
-        _text, data = _load_mcp(_mcp_path(folder))
-    except (IntegrationError, OSError):
-        return False
-    servers = data.get("mcpServers")
-    return isinstance(servers, dict) and SERVER_NAME in servers and _skill_path(folder).exists()
+    return _mcp_json.has_server(_mcp_path(folder)) and _skill_path(folder).exists()

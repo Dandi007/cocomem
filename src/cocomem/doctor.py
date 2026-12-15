@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePath
 
 from cocomem import adapters, discovery, ingest, integrations, schema
-from cocomem.adapters import all_adapters, base
+from cocomem.adapters import all_adapters, antigravity, base
 from cocomem.adapters.base import Adapter
 from cocomem.paths import Paths
 from cocomem.settings import ExcludeSpec, Settings, SettingsError, SourceSpec, load_settings
@@ -98,9 +98,14 @@ def run_checks(paths: Paths) -> tuple[bool, str]:
 
 
 def _is_known_pair(files: list[str]) -> bool:
-    """Two forms of one session: plain and compressed, or active and archived."""
-    stems = {PurePath(f).name.removesuffix(".zst") for f in files}
-    return len(stems) == 1
+    """Two forms of one session: plain and compressed, active and archived, or the two
+    transcripts Antigravity writes for every conversation."""
+    paths = [PurePath(f) for f in files]
+    if len({path.name.removesuffix(".zst") for path in paths}) == 1:
+        return True
+    return len({path.parent for path in paths}) == 1 and all(
+        path.name in antigravity.TRANSCRIPTS for path in paths
+    )
 
 
 def _check_daemon(paths: Paths, good: Report, warn: Report, bad: Report) -> None:

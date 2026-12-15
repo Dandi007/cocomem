@@ -1,6 +1,6 @@
 # Session file formats
 
-Reference for the adapters in [design.md](design.md), section 4. It records the structure of real session logs: field names and value types only, taken from samples written by Claude Code and Codex in late 2026, and by Gemini CLI, opencode and Cursor in 2026 (each section says what it was checked against). It contains no session content. None of these formats is documented by its vendor, so treat this as observed, not guaranteed. Adapters must ignore fields and record types they do not know.
+Reference for the adapters in [design.md](design.md), section 4. It records the structure of real session logs: field names and value types only, taken from samples written by Claude Code and Codex in late 2026, and by Gemini CLI, opencode, Cursor and Antigravity in 2026 (each section says what it was checked against). It contains no session content. None of these formats is documented by its vendor, so treat this as observed, not guaranteed. Adapters must ignore fields and record types they do not know.
 
 ## Claude Code
 
@@ -288,3 +288,68 @@ Paths may be relative to the workspace. No MCP tool call was in the sample; coco
 **Changes.** A chat's version is the length and `lastUpdatedAt` of its record and the number of its bubble keys, counted from the key index without reading the bubbles. Listing the sample took about 60 ms.
 
 **Other stores.** The Cursor CLI (`~/.cursor/chats/*/*/store.db`) and `~/.cursor/projects/*/agent-transcripts/` were absent or empty in the sample and are not read.
+
+## Antigravity
+
+Observed in one install of the Antigravity app, version 2.41.0, on macOS in December 2026: two conversations, of 30 and of 6 steps, the second a subagent of the first. The tools called were `read_file`, `write_file`, `edit_file`, `run_command`, `invoke_subagent`, `send_message`, `list_plugin_accounts` and `call_mcp_tool`. That is a small sample. What it does not show is taken from three places in the same install, and marked below: the tool declarations sent to the model (in the conversation's database), the documents Antigravity ships for its own agents (`builtin/skills`), and a script in its language server that reads transcripts. Field names and types only.
+
+**Location.** Antigravity keeps its data under `~/.gemini`, next to Gemini CLI's. The app's data folder is `~/.gemini/antigravity`. Other tools report `~/.gemini/antigravity-cli` for the `agy` CLI and `~/.gemini/antigravity-ide` for the IDE, with the same layout; neither was in the sample, and cocomem reads each when it has a `brain` folder. A data folder is one source root.
+
+| Path under the data folder | What it is |
+|---|---|
+| `brain/<conversation id>/.system_generated/logs/transcript_full.jsonl` | The transcript, every text whole. cocomem reads this |
+| `brain/<conversation id>/.system_generated/logs/transcript.jsonl` | The same lines, compact: long texts cut, and the arguments of tool calls as JSON texts. Read when the whole one is not there |
+| `brain/<conversation id>/.system_generated/logs/chunks/transcript{,_full}/00000000.jsonl` | Copies in numbered pieces. In the sample, one piece equal to the transcript. Not read |
+| `brain/<conversation id>/.system_generated/steps/<step index>/output.txt` | The output of a step by itself (a command's output; what a write said). The transcript has the same text. Not read |
+| `brain/<conversation id>/.system_generated/messages/<message id>.json` | A message another conversation sent to this one: `{id, sender, recipient, priority, timestamp, content, renderDetails, sourceMetadata}`. The transcript has it as a step. Not read |
+| `brain/<conversation id>/.system_generated/subagents/<conversation id>.json` | A subagent this conversation started: `{conversationId, subagentDescriptor, state, spawnStepIndex, workspaceUris}`. Not read |
+| `brain/<conversation id>/scratch/`, `brain/<conversation id>/.user_uploaded/` | Files the agent or the user put there. Not read |
+| `conversations/<conversation id>.db` | The conversation as SQLite: tables `steps` (`idx`, `step_type`, `status`, `metadata`, `step_payload`, ...), `trajectory_meta`, `trajectory_metadata_blob`, `gen_metadata`, `executor_metadata`, `parent_references`, `battle_mode_infos`; `user_version` 1. The blobs are protobuf with no published schema. Not read |
+| `conversation_summaries.db` | Antigravity's list of conversations; see below |
+| `annotations/<conversation id>.pbtxt` | `title`, `last_user_view_time`. Not read |
+| `mcp/<server>/<tool>.json`, `mcp/<server>/instructions.md` | What each MCP server declares. The agent reads a tool's file with `read_file` before it calls the tool |
+| `presence/`, `daemon/`, `builtin/`, `cache/`, `plugin_data/`, `sidecar_data/` | Not sessions |
+
+The conversation id is a UUID. Other tools report that older versions kept a conversation only as `conversations/<id>.pb`, an encrypted protobuf, with no transcript; none was in the sample, and cocomem does not read them.
+
+**Framing.** One JSON object per line, one line per step, appended to. Both transcripts have the same lines in the same order, so a `seq` means the same step in either. In the compact transcript a step with a cut text has `truncated_fields: [str]`, which names the fields: `content`, or `tool_calls` when an argument was cut (the `Content` of a `write_file`). Antigravity's own documents say: read the compact transcript, and where a step has `truncated_fields`, the same line of the whole one.
+
+**Steps.** `{step_index: int, type, source, status, created_at, content, ...}`. `created_at` is ISO 8601 UTC with seconds (`2026-12-15T06:45:54Z`). `type`, `source` and `status` are the names of protobuf enums without their prefixes (`CORTEX_STEP_TYPE_`, `CORTEX_STEP_SOURCE_`, `CORTEX_STEP_STATUS_`); cocomem accepts them with the prefix too.
+
+| `type` | Fields | Use in cocomem |
+|---|---|---|
+| `USER_INPUT` | `content`; `source` is `USER_EXPLICIT` for what the user typed | See below |
+| `PLANNER_RESPONSE` | `content` (the answer, often empty in a step that calls tools), `thinking?`, `tool_calls?: [{name, args: {...}}]`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`; `source` is `MODEL` | `thinking`, `answer` and one `tool_call` per call. The first `model` is the session's |
+| `GENERIC` | `content` (the tool's output, after the lines `Created At:` and `Completed At:`; a command's after `Command output:`), `exit_code?: int` on the result of a shell command, `error?: str` on a step with status `ERROR`; `source` is `MODEL` | A `tool_result`; see below |
+| `SYSTEM_MESSAGE` | `content`; `source` is `SYSTEM` | A message from another conversation, or `injected`; see below |
+
+Any other type counts as unknown. The binary names more than a hundred step types (`RUN_COMMAND`, `CODE_ACTION`, `VIEW_FILE`, `MCP_TOOL`, `CHECKPOINT`, ...); the script treats every tool result as `GENERIC`, as the sample has it.
+
+`status` is `DONE` or `ERROR` in the sample. The binary also names `RUNNING` (a tool sent to the background), `INVALID`, `CANCELED`, `INTERRUPTED`, `HALTED`, `PENDING`, `QUEUED`, `WAITING`, `GENERATING`, `CLEARED`. cocomem takes `ERROR`, `INVALID`, `CANCELED`, `INTERRUPTED` and `HALTED` as a failed result, and so an `exit_code` that is not 0: a command that ended with 1 has the status `DONE`. A `read_file` of a file that is not there has the status `ERROR` and `error`, and so has an MCP tool that failed.
+
+**User steps.** `content` is `<USER_REQUEST>`, the typed text, `</USER_REQUEST>`, then blocks Antigravity adds: `<ADDITIONAL_METADATA>` (the local time) and `<USER_SETTINGS_CHANGE>` (a changed setting, such as the model) in the sample. The typed text is a `prompt`; the rest of the step is one `injected` block. A user step whose `source` is not `USER_EXPLICIT` (the binary names `USER_IMPLICIT`, `SYSTEM`, `SYSTEM_SDK`) is all `injected`; none was in the sample.
+
+**System steps and messages between conversations.** `content` is one sentence (`The following is a <SYSTEM_MESSAGE> not actually sent by the user. ...`), then `<SYSTEM_MESSAGE>` on a line of its own, the text, and `</SYSTEM_MESSAGE>`. A message one conversation sent to another has the text `[Message] timestamp=<ISO time> sender=<conversation id> priority=<MESSAGE_PRIORITY_HIGH> content=<the message>`. Two were in the sample: the brief of a subagent (the `Prompt` of the parent's `invoke_subagent`), which is the first step of the subagent's conversation, and what the subagent sent back with `send_message`, a step of the parent's. A subagent's conversation has no `USER_INPUT` step. cocomem takes a message from the conversation's parent as a `task`, and one from any other conversation as an `agent_message` with a first line `from <sender>`. A system step with no such message (the script reads these for the end of a background task; none was in the sample) is `injected`.
+
+**Tool calls and results.** A call has a name and arguments but no id, and a result names neither its call nor its tool. Antigravity logs the results of a model step after it, in the order of its calls, so the result at `step_index` *i* answers call *i − p − 1* of the model step at *p*; a call that is not valid is logged ahead of the others, which is why the index decides. This is the rule of Antigravity's own script, which falls back to the order where a step has no index. In the sample a model step made up to five calls, two of which failed, and the results came in the order of the calls. cocomem gives a call the id `<seq>:<place in the step>`. A result with no such call is kept with no tool. A call of a tool that takes no arguments has no `args`.
+
+In the whole transcript an argument has its JSON type. In the compact one every argument is a JSON text: `"\"/src/a.py\""`, `"40"`. A text that is not valid JSON (one that was cut may not be) is kept as it is.
+
+| Tool | Arguments | cocomem |
+|---|---|---|
+| `read_file` | `Path`, `StartLine?`, `EndLine?`, `ByteOffset?` | A read |
+| `run_command` | `CommandLine`, `IsDaemon?`, `WaitMsBeforeAsync?`, `BypassSandbox?`, `NotificationTimeoutSeconds?`, `toolSummary?` | A command |
+| `write_file` | `Path`, `Content`, `Append?`, `Overwrite?`, `ArtifactMetadata?` | A write |
+| `edit_file` | `Path`, `Target`, `Replacement`, `Edits?`, `ArtifactMetadata?` | An edit. The result says how many replacements and lines |
+| `invoke_subagent` (`Prompt`, `Role`, `TypeName`, `Model?`, `Workspace?`; the result holds `{conversationId, logAbsoluteUri, workspaceUris}` of the new conversation), `send_message` (`Recipient`: a conversation id, `Message`), `define_subagent`, `manage_subagents`, `manage_task`, `schedule`, `run_workflow`, `search_web`, `ask_question`, `update_focus`, `update_steps`, `swarm`, `search_marketplace`, `list_plugin_accounts` | | Tool calls only |
+| `call_mcp_tool` | `ServerName`, `ToolName`, `Arguments: {...}` | Stored as a call of `mcp_<server>_<tool>` with `Arguments` as its input, the name Antigravity's documentation gives an MCP tool that is declared to the model. `mcp_cocomem_*` output is not stored |
+
+The tools named at the start of this section were called in the sample, each with its result paired as above; the MCP server was cocomem's own, set up by `cocomem install antigravity`. The names and arguments of the other tools are from the tool declarations. `view_file` with `AbsolutePath`, the name of an older version, is read as a read too. A path may be relative to the workspace.
+
+**The list of conversations.** `conversation_summaries.db` has a table `conversation_summaries`: `conversation_id`, `title`, `preview`, `step_count`, `last_modified_time`, `workspace_uris` (a JSON list of `file://` URIs), `status` (`CASCADE_RUN_STATUS_IDLE`), `source`, `project_id`, `agent_name`, `parent_conversation_id`, `nesting_depth`, `last_user_input_time`, `app_data_dir`, `raw_summary` (protobuf), and others. A subagent's row has its parent in `parent_conversation_id`, the `TypeName` it was started with in `agent_name`, `nesting_depth` 1 and no title. The database also has a full-text index of Antigravity's own (`conversations_fts`) and `conversation_parents (conversation_id, parent_id)`, empty in the sample.
+
+The transcript does not hold the working directory or the title. cocomem takes them from this table: the first folder of `workspace_uris`, `title`, and also `agent_name` and `parent_conversation_id` (a conversation with one was started by an agent). It is a side file: a session is parsed again only when its transcript changes, and in the sample Antigravity wrote the table some minutes after the last step, so a title can be missing until the next step of the conversation. The database is in WAL mode while Antigravity runs. cocomem opens it read-only, and where that fails (a folder that cannot be written, such as a read-only mount) reads the file as it is.
+
+**Who started a conversation.** A conversation with a `parent_conversation_id`, or one whose first step is a message from another conversation, was started by an agent; the sender of that message is its parent when the table names none. Any other counts as started by the user once it has a step with `source` `USER_EXPLICIT`.
+
+**Configuration.** Not session data, but what `cocomem install antigravity` writes to, from Antigravity's documents: MCP servers in `~/.gemini/config/mcp_config.json` (`{mcpServers: {<name>: {command, args?, env?}}}`, plain JSON; the app makes the file empty), skills in `~/.gemini/config/skills/<name>/SKILL.md` (front matter `name`, `description`), and `~/.gemini/GEMINI.md` and `AGENTS.md` as rules that are always on.

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from cocomem import telemetry
-from cocomem.integrations import _files, claude_code, cursor, gemini_cli
+from cocomem.integrations import _files, antigravity, claude_code, cursor, gemini_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", "gemini-extension.json")
@@ -63,6 +63,7 @@ def test_mcp_server_entries_match_install() -> None:
     expected = {"command": "cocomem", "args": ["mcp"]}
     assert gemini_cli.SERVER == expected
     assert cursor.SERVER == expected
+    assert antigravity.SERVER == expected
     gemini = _json("gemini-extension.json")
     assert gemini["mcpServers"] == {gemini_cli.SERVER_NAME: gemini_cli.SERVER}
     assert gemini["contextFileName"] == "GEMINI.md"

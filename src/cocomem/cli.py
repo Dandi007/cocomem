@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from cocomem.daemon import protocol
 
 # The agents cocomem knows; the settings admit only these.
-AGENT_HELP = "claude-code, codex, gemini-cli, opencode or cursor."
+AGENT_HELP = "claude-code, codex, gemini-cli, opencode, cursor or antigravity."
 
 app = typer.Typer(
     name="cocomem",
@@ -507,8 +507,9 @@ def install(
     profile: Annotated[
         list[Path] | None,
         typer.Option(
-            help="The agent's configuration folder: a Claude Code profile, the Codex or Gemini "
-            "CLI home, the opencode configuration folder, or the Cursor home. Repeatable."
+            help="The agent's configuration folder: a Claude Code profile, the Codex home, "
+            "the Gemini home (Gemini CLI, Antigravity), the opencode configuration folder, or "
+            "the Cursor home. Repeatable."
         ),
     ] = None,
 ) -> None:
@@ -566,8 +567,8 @@ def sources_add(
         str,
         typer.Argument(
             help="Where the agent keeps its sessions: a Claude Code profile's projects folder, "
-            "the Codex home, the Gemini CLI tmp folder, or the database of opencode or "
-            "Cursor."
+            "the Codex home, the Gemini CLI tmp folder, an Antigravity data folder, or the "
+            "database of opencode or Cursor."
         ),
     ],
 ) -> None:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from cocomem.integrations import (
+    antigravity,
     claude_code,
     codex,
     cursor,
@@ -37,13 +38,15 @@ AGENTS: dict[str, _Integration] = {
     "gemini-cli": gemini_cli,
     "opencode": opencode,
     "cursor": cursor,
+    "antigravity": antigravity,
 }
 
 
 @dataclass(frozen=True)
 class Target:
     """Where one agent reads its configuration: a Claude Code profile, the Codex home, the
-    Gemini CLI home, the opencode configuration folder, or the Cursor home."""
+    Gemini home (Gemini CLI and Antigravity), the opencode configuration folder, or the
+    Cursor home."""
 
     agent: str
     folder: Path

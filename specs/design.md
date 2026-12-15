@@ -4,12 +4,13 @@ Requirement: [product_proposal.md](product_proposal.md). This design covers phas
 
 ## Goal
 
-cocomem v1 indexes the session logs of Claude Code, Codex, Gemini CLI, opencode and Cursor into one local SQLite database, keeps it current while sessions run, and lets an agent search, read, and query that history through a CLI and an MCP server. It uses no model and makes no network call of its own; CocoIndex, in the daemon, sends a few anonymous usage events unless the user turns them off (section 7, "CocoIndex's usage events"). A background daemon is the only writer; readers open the database directly.
+cocomem v1 indexes the session logs of Claude Code, Codex, Gemini CLI, opencode, Cursor and Antigravity into one local SQLite database, keeps it current while sessions run, and lets an agent search, read, and query that history through a CLI and an MCP server. It uses no model and makes no network call of its own; CocoIndex, in the daemon, sends a few anonymous usage events unless the user turns them off (section 7, "CocoIndex's usage events"). A background daemon is the only writer; readers open the database directly.
 
 ### In scope
 
 - Adapters for Claude Code (`.jsonl`, with subagent transcripts) and Codex (`.jsonl` and `.jsonl.zst`).
 - Adapters for Gemini CLI (`.json` and `.jsonl` session files), and two agents that keep their sessions in a SQLite database: opencode (`opencode.db`) and Cursor (`state.vscdb`).
+- An adapter for Antigravity (the `transcript_full.jsonl` and `transcript.jsonl` of each conversation).
 - Tables: `sessions`, `events` with a full-text index, `turns`, `file_touches`, `commands`, `links`.
 - Commands: `init`, `search`, `read`, `sessions`, `query`, `describe`, `brief`, `status`, `doctor`, `sources`, `exclude`, `reindex`, `install`, `uninstall`, `mcp`, `daemon status|stop|restart|install|uninstall`.
 - The daemon, with live watching.
@@ -69,6 +70,7 @@ src/cocomem/
     gemini_cli.py
     opencode.py        a DatabaseAdapter
     cursor.py          a DatabaseAdapter
+    antigravity.py
   normalize.py         caps, redaction, echo removal, turn building, file/command/link extraction
   redact.py            secret patterns
   identity.py          working directory -> project, with identity.db
@@ -87,11 +89,13 @@ src/cocomem/
   mcp_server.py
   integrations/
     _files.py          safe edits of the user's files; the instructions text
+    _mcp_json.py       the MCP entry in a JSON file, and the record of what install made
     claude_code.py     skill and hooks
     codex.py           MCP entry and AGENTS.md snippet
     gemini_cli.py      MCP entry and GEMINI.md snippet
     opencode.py        MCP entry and an instructions file
     cursor.py          MCP entry and the skill
+    antigravity.py     MCP entry, the skill and the GEMINI.md snippet
     skill/SKILL.md
 ```
 
@@ -127,7 +131,7 @@ Times are ISO 8601 strings in UTC, so they compare as strings; a time that the l
 CREATE TABLE sessions (
   source            TEXT NOT NULL,     -- source name from settings.yml
   session_id        TEXT NOT NULL,
-  agent             TEXT NOT NULL,     -- 'claude-code' | 'codex' | 'gemini-cli' | 'opencode' | 'cursor'
+  agent             TEXT NOT NULL,     -- 'claude-code' | 'codex' | 'gemini-cli' | 'opencode' | 'cursor' | 'antigravity'
   parent_session_id TEXT,              -- set for a subagent transcript
   agent_name        TEXT,              -- from the session's `agent-name` record, when present
   started_by        TEXT,              -- 'user' | 'agent'; NULL when the log does not say
@@ -355,6 +359,7 @@ class RawBlock:
 | Gemini CLI | The `sessionId` of the log. The component key is the file name without its extension, which holds only 8 characters of it: the same for both forms and both project folders of a session |
 | opencode | `session.id` in the database |
 | Cursor | The composer id in the database |
+| Antigravity | The conversation id: the name of the conversation's folder under `brain/` |
 
 The `session_id` of a session file is a function of the file's relative path alone (`Adapter.session_id`), not of its content. A `.jsonl` file and its `.jsonl.zst` form have the same id. A session in a database has the id the database gives it.
 
@@ -362,7 +367,7 @@ Commands accept any unique prefix of a `session_id`, as git does for commits. Ou
 
 The observed structure of every format is in [session_formats.md](session_formats.md).
 
-**Records are lines.** An event's `seq` is a line of the session's text as `Adapter.decode` gives it: JSON Lines, one record per line. Claude Code and Codex write that form. The other adapters turn what their agent writes into it: Gemini CLI's JSON document or log is replayed into one line per message; a database session is exported as one line for the session and one per message (and per part, for opencode). `read --raw` shows these lines, so it works the same for every agent.
+**Records are lines.** An event's `seq` is a line of the session's text as `Adapter.decode` gives it: JSON Lines, one record per line. Claude Code and Codex write that form. The other adapters turn what their agent writes into it: Gemini CLI's JSON document or log is replayed into one line per message; a database session is exported as one line for the session and one per message (and per part, for opencode). Antigravity's transcripts are that form already: one line per step. `read --raw` shows these lines, so it works the same for every agent.
 
 **Claude Code mapping.** Only records of type `user` and `assistant` produce events. `api-request*` records repeat the same content and must be skipped.
 
@@ -490,7 +495,7 @@ async def process_session(file: localfs.File, src: SourceSpec, exclude: ExcludeS
 - **The installed CocoIndex is checked at start.** The pipeline needs `declare_fts_index` on the SQLite table target and the `debounce` option of `walk_dir`. If either is missing, the start fails with a message that names it and the installed version.
 - **Cost.** A session whose file did not change is a memo hit and declares nothing. A file that grew runs again and declares all of its rows; unchanged rows cost about 16 µs each. Measured cost of one append: 0.08 s for a median session, 0.3 s for the largest.
 - **`SourceSpec` and `ExcludeSpec` are frozen dataclasses** and are arguments, so a change to either runs the affected components again. `SourceSpec` is `(name, agent, root)`.
-- **A source is one root folder of one agent, or one database.** For Claude Code it is a profile's `projects` folder. For Codex it is the Codex home, and the adapter's path matcher admits only `sessions/` and `archived_sessions/` under it. So a session that Codex compresses or archives stays inside one source. For Gemini CLI it is `<Gemini home>/tmp`. For opencode and Cursor it is the database file.
+- **A source is one root folder of one agent, or one database.** For Claude Code it is a profile's `projects` folder. For Codex it is the Codex home, and the adapter's path matcher admits only `sessions/` and `archived_sessions/` under it. So a session that Codex compresses or archives stays inside one source. For Gemini CLI it is `<Gemini home>/tmp`. For Antigravity it is a data folder (`~/.gemini/antigravity`), and the matcher admits only the two transcripts under `brain/<id>/.system_generated/logs/`: two forms of one session, the whole one preferred. For opencode and Cursor it is the database file.
 - **A database source is polled.** opencode and Cursor keep every session in one SQLite database, which they write while they run, so no file event names a session. `DatabaseSessions` is a `LiveMapView` of its own: every second it looks at the time and size of the database and its `-wal` file; when they changed, it asks the adapter for every session and its version (`DatabaseAdapter.list_sessions`, one or two grouped queries) and passes on each session whose version changed, and a delete for each one that is gone. Once an hour it runs a full pass anyway. After a listing, the next one waits at least 20 times as long as it took, so a large database that its agent writes all the time costs at most about 5% of a core (Cursor's: 60 ms for 364 chats in a 280 MB database). A full pass runs only on a listing that worked, because it removes every session it does not see: while the database cannot be read, its sessions keep their rows. The component's value is `(database, session id, version)`, so the memo holds while the version does, and only then is the session exported (`export_session`) and parsed. The database is opened read-only, never immutable, so that what is still in the write-ahead log is seen. A database that cannot be read for a moment (locked, mid-migration) keeps the last listing; one that is gone has no sessions. `raw_path` is `<database>#<session id>`, and `read --raw` exports the session again. A version is only as good as what it reads: Cursor's is the size and update time of the chat record and the number of message keys, because reading every message body costs about a second on a 280 MB database. A change to a message that touches neither is not seen until the chat changes again.
 - **Exclusions.** `exclude.paths` are globs matched against the session's `cwd`. `exclude.projects` are project ids. `exclude.sessions` are session ids. An excluded session declares no rows, so CocoIndex removes the rows it had.
 - **A deleted session.** When the last file of a session is gone, CocoIndex removes its component and its rows. The index follows the source.
@@ -756,6 +761,7 @@ The brief starts with four lines: a title; the rule below on whose words can sti
 - Gemini CLI: `<Gemini home>/tmp`, where the home is `$GEMINI_CLI_HOME/.gemini` or `~/.gemini`.
 - opencode: `opencode.db` (and `opencode-<channel>.db`) in `$XDG_DATA_HOME/opencode`, by default `~/.local/share/opencode`, on macOS too.
 - Cursor: `<Cursor user folder>/globalStorage/state.vscdb` (`~/Library/Application Support/Cursor/User` on macOS, `~/.config/Cursor/User` on Linux).
+- Antigravity: `~/.gemini/antigravity`, `~/.gemini/antigravity-cli` and `~/.gemini/antigravity-ide`, each when it has a `brain` folder. Each is a source of its own, named after the folder.
 
 A database source counts the sessions the adapter lists.
 
@@ -802,6 +808,7 @@ Loading the settings fails with a clear message, which names the key, when: one 
 - `cocomem install gemini-cli` adds `mcpServers.cocomem` to `settings.json` of the Gemini home, edited as text so that the user's comments stay, and the same section as Codex's `AGENTS.md` to the global context file (`GEMINI.md`, or the first name in `context.fileName`).
 - `cocomem install opencode` adds `mcp.cocomem` to the global config (`opencode.jsonc`, `opencode.json` or `config.json` in `$XDG_CONFIG_HOME/opencode`, the first that exists), writes `cocomem.md` next to it and adds that file to the config's `instructions`. It does not write the global `AGENTS.md`: opencode reads only the first global rules file it finds, so a new `AGENTS.md` would hide the user's `~/.claude/CLAUDE.md`. A config with comments is not changed; install says what to add.
 - `cocomem install cursor` adds `mcpServers.cocomem` to `~/.cursor/mcp.json` and writes the skill to `~/.cursor/skills/cocomem/SKILL.md`. Cursor keeps user rules in its settings, not in a file, so the skill is the file it reads. Cursor also reads `~/.claude/skills`, so with the Claude Code integration installed too it sees the skill twice.
+- `cocomem install antigravity` adds `mcpServers.cocomem` to `config/mcp_config.json` of the Gemini home (`~/.gemini`), writes the skill to `config/skills/cocomem/SKILL.md`, and adds the section to `GEMINI.md` of that home, which Antigravity reads as a rule that is always on. Antigravity's app, IDE and CLI read the same three places. Gemini CLI reads that `GEMINI.md` too, so the section is there once for both integrations: uninstalling one leaves it while the other is installed. What install made in `mcp_config.json` is recorded in `install.json` next to the skill, as for Cursor; Antigravity makes that file empty, and uninstall leaves it empty again.
 - Gemini CLI, opencode and Cursor pass their environment on to an MCP server, so unlike Codex they need no list of CocoIndex's usage-event variables.
 - `cocomem uninstall <agent>` removes exactly what `install` added: its own hooks and blocks, and a file, key or list only if install created it and it is empty again. It never deletes a file that was there before.
 - Every write to an agent's configuration file goes to a temporary file that then replaces the original. For Codex, the result must parse as TOML before it replaces `config.toml`.
@@ -924,7 +931,7 @@ Install, `init`, the six read commands, how retention works, how to exclude, how
 | `src/cocomem/paths.py` | New: locations under `COCOMEM_DIR` |
 | `src/cocomem/model.py` | New: row and parse types |
 | `src/cocomem/schema.py` | New: schema registry, DDL, version, rebuild rules |
-| `src/cocomem/adapters/` | New: Claude Code, Codex, Gemini CLI, opencode and Cursor adapters |
+| `src/cocomem/adapters/` | New: Claude Code, Codex, Gemini CLI, opencode, Cursor and Antigravity adapters |
 | `src/cocomem/normalize.py`, `redact.py` | New: shared normalization and redaction |
 | `src/cocomem/identity.py` | New: project resolution and cache |
 | `src/cocomem/settings.py`, `discovery.py` | New: settings and source discovery |
@@ -958,3 +965,4 @@ Install, `init`, the six read commands, how retention works, how to exclude, how
 8. The store keeps no byte offsets into the raw files. `read --raw` finds lines by counting them.
 9. The connector creates the tables too. An earlier version had cocomem create them, so that they existed before the pipeline started. That gained about 0.1 s, once for each rebuild, and cost a second definition of the schema.
 10. Gemini CLI messages after a `$rewindTo` are dropped, as Gemini CLI drops them when it loads a session.
+11. Antigravity's transcripts are read, not its conversation databases (`conversations/<id>.db`). The databases hold more (token counts, permissions, the model's raw output), but as protobuf with no published schema, which changed in many releases of 2026; the transcripts are what Antigravity writes for its own agents to read. A conversation that has no transcript (one from a version that wrote only an encrypted `.pb` file) is not indexed.

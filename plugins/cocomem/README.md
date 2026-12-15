@@ -1,6 +1,6 @@
 # cocomem for Claude
 
-This plugin adds the **cocomem** skill to Claude. The skill teaches Claude to search and read the history of past coding-agent sessions on this machine (Claude Code, Codex, Gemini CLI, opencode and Cursor) with the `cocomem` command: what you asked and decided earlier, why a file was changed, how something was fixed before, which commands work in a project, and where unfinished work stopped.
+This plugin adds the **cocomem** skill to Claude. The skill teaches Claude to search and read the history of past coding-agent sessions on this machine (Claude Code, Codex, Gemini CLI, opencode, Cursor and Antigravity) with the `cocomem` command: what you asked and decided earlier, why a file was changed, how something was fixed before, which commands work in a project, and where unfinished work stopped.
 
 ## What it runs
 

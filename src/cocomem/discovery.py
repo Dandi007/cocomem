@@ -77,7 +77,8 @@ def _source_name(agent: str, root: Path) -> str:
     if agent == "claude-code":
         # ~/.claude/projects -> claude; ~/.claude-work/projects -> claude-work
         return _slug(root.parent.name.lstrip("."))
-    if agent == "codex":
+    if agent in ("codex", "antigravity"):
+        # ~/.codex -> codex; ~/.gemini/antigravity-cli -> antigravity-cli
         return _slug(root.name.lstrip("."))
     return _slug(agent)
 

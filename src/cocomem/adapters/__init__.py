@@ -22,6 +22,7 @@ _DB_SEPARATOR = "#"
 
 
 def all_adapters() -> dict[str, AnyAdapter]:
+    from cocomem.adapters.antigravity import AntigravityAdapter
     from cocomem.adapters.claude_code import ClaudeCodeAdapter
     from cocomem.adapters.codex import CodexAdapter
     from cocomem.adapters.cursor import CursorAdapter
@@ -34,6 +35,7 @@ def all_adapters() -> dict[str, AnyAdapter]:
         GeminiCliAdapter(),
         OpencodeAdapter(),
         CursorAdapter(),
+        AntigravityAdapter(),
     ]
     return {a.agent: a for a in adapters}
 

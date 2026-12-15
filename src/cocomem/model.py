@@ -73,7 +73,7 @@ def col(doc: str) -> Any:
 class SessionRow:
     source: str = col("Source name from settings.yml")
     session_id: str = col("Session id; unique within a source")
-    agent: str = col("'claude-code', 'codex', 'gemini-cli', 'opencode' or 'cursor'")
+    agent: str = col("'claude-code', 'codex', 'gemini-cli', 'opencode', 'cursor' or 'antigravity'")
     parent_session_id: str | None = col("Set for a subagent transcript")
     agent_name: str | None = col("Name the agent recorded for itself, when present")
     started_by: str | None = col(

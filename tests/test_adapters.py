@@ -106,6 +106,7 @@ def test_registry_has_every_agent() -> None:
         "gemini-cli",
         "opencode",
         "cursor",
+        "antigravity",
     }
     assert isinstance(adapter_for("claude-code"), ClaudeCodeAdapter)
     assert isinstance(adapter_for("codex"), CodexAdapter)

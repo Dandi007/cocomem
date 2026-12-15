@@ -4,7 +4,8 @@ The MCP server goes in ``settings.json`` of the Gemini home, under ``mcpServers`
 CLI reads that file as JSON with comments, so it is edited as text: the entry is put in,
 or taken out, where it belongs, and the rest of the file stays as the user wrote it. The
 result is parsed before it is written. The instructions go in the global context file,
-``GEMINI.md`` unless ``context.fileName`` names another.
+``GEMINI.md`` unless ``context.fileName`` names another. Antigravity reads ``GEMINI.md`` of
+the same home as a rule, so its integration shares the section (see ``antigravity.py``).
 
 Gemini CLI passes its environment on to an MCP server, without the variables whose names
 look like secrets (``*TOKEN*``, ``*KEY*``, ...). CocoIndex's usage-event variables are not
@@ -304,13 +305,19 @@ def install(folder: Path | None = None) -> list[str]:
 
 
 def uninstall(folder: Path | None = None) -> list[str]:
-    """Remove the MCP server entry and the section that install added."""
+    """Remove the MCP server entry and the section that install added. Antigravity reads
+    ``GEMINI.md`` of the same home, so the section stays there while it is installed."""
+    from cocomem.integrations import antigravity  # it asks this module the same question
+
     home = folder or default_folder()
     done: list[str] = []
     line = _uninstall_settings(home / _SETTINGS)
     if line is not None:
         done.append(line)
+    shared = home / antigravity.RULES_FILE if antigravity.is_installed(home) else None
     for path in dict.fromkeys([*_context_files(home), home / _CONTEXT_FILE]):
+        if path == shared:
+            continue
         removed = uninstall_md_section(path)
         if removed:
             done.append(f"removed the section from {path}")
