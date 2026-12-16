@@ -235,9 +235,13 @@ _OPEN_TAG_RE = re.compile(r"<([A-Za-z][\w-]*)(?:\s[^<>]*)?>")
 _BLANK_LINE_RE = re.compile(r"\n[ \t\r]*\n")
 _REFERENCED_SESSION_HEADER = "[Referenced session:"
 _SESSION_MESSAGE_HEADER = "[Message from session:"
-_T3_DELEGATED_HEADER = "[T3 Code: the agent in T3 thread "
-_T3_WRAPPED_DELEGATED_RE = re.compile(
-    r"<user_request>\s*\[T3 Code: the agent in T3 thread "
+_T3_DELEGATED_LINE = (
+    r'\[T3 Code: the agent in T3 thread "[^"\r\n]+" sent this message, not the user\.\]'
+)
+_T3_DELEGATED_RE = re.compile(
+    rf"^(?:(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?"
+    rf"<user_request>\s*)?{_T3_DELEGATED_LINE}",
+    re.DOTALL,
 )
 _INTERRUPT_NOTE = "[Request interrupted by"
 
@@ -308,7 +312,7 @@ def typed_text_kind(text: str, typed_kind: str) -> str:
     start = text.lstrip()
     if start.startswith(_SESSION_MESSAGE_HEADER):
         return KIND_AGENT_MESSAGE
-    if start.startswith(_T3_DELEGATED_HEADER) or _T3_WRAPPED_DELEGATED_RE.search(start):
+    if _T3_DELEGATED_RE.match(start):
         return KIND_TASK
     if start.startswith(_INTERRUPT_NOTE):
         return KIND_INJECTED

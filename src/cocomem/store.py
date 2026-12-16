@@ -1357,8 +1357,18 @@ def _snippets(
     return {rowid: one_line(text, chars) for rowid, text in rows}
 
 
-def _like_clause(parts: Sequence[str | None]) -> tuple[str, list[str]]:
-    """Build a SQL WHERE clause from raw query parts (None denotes OR)."""
+def _balanced_join(clauses: Sequence[str], op: str) -> str:
+    """Join SQL boolean clauses in a balanced binary tree (depth O(log N))."""
+    if len(clauses) == 1:
+        return clauses[0]
+    mid = len(clauses) // 2
+    left = _balanced_join(clauses[:mid], op)
+    right = _balanced_join(clauses[mid:], op)
+    return f"({left} {op} {right})"
+
+
+def _like_groups(parts: Sequence[str | None]) -> list[list[str]]:
+    """Split raw query parts (None denotes OR) into deduplicated AND-groups."""
     groups: list[list[str]] = [[]]
     for p in parts:
         if p is None:
@@ -1366,7 +1376,22 @@ def _like_clause(parts: Sequence[str | None]) -> tuple[str, list[str]]:
                 groups.append([])
         else:
             groups[-1].append(p)
-    groups = [g for g in groups if g]
+    deduped: list[list[str]] = []
+    seen_groups: set[tuple[str, ...]] = set()
+    for g in groups:
+        if not g:
+            continue
+        uniq = list(dict.fromkeys(g))
+        key = tuple(uniq)
+        if key not in seen_groups:
+            seen_groups.add(key)
+            deduped.append(uniq)
+    return deduped
+
+
+def _like_clause(parts: Sequence[str | None]) -> tuple[str, list[str]]:
+    """Build a SQL WHERE clause from raw query parts (None denotes OR)."""
+    groups = _like_groups(parts)
     or_clauses: list[str] = []
     params: list[str] = []
     for g in groups:
@@ -1374,8 +1399,8 @@ def _like_clause(parts: Sequence[str | None]) -> tuple[str, list[str]]:
         for term in g:
             and_clauses.append("e.text LIKE ? ESCAPE '\\'")
             params.append(f"%{_like_escape(term)}%")
-        or_clauses.append("(" + " AND ".join(and_clauses) + ")")
-    return "(" + " OR ".join(or_clauses) + ")", params
+        or_clauses.append(_balanced_join(and_clauses, "AND"))
+    return _balanced_join(or_clauses, "OR"), params
 
 
 def _like_snippet(text: str, terms: Sequence[str], chars: int) -> str:
@@ -1416,10 +1441,12 @@ def _search_like(
     allow_widen: bool = True,
 ) -> SearchResult:
     """Fallback search via scoped LIKE for short (<3 char) CJK queries."""
-    terms = [p for p in parts if p is not None]
+    query_groups = _like_groups(parts)
+    terms = list(dict.fromkeys(t for g in query_groups for t in g))
     strict_clause, strict_params = _like_clause(parts)
     wider_parts: list[str | None] | None = None
-    if allow_widen and len(terms) > 1 and None not in parts:
+    # Widen whenever strict has at least one multi-term AND group (matching build_match).
+    if allow_widen and len(terms) > 1 and any(len(g) > 1 for g in query_groups):
         wider_parts = []
         for idx, t in enumerate(terms):
             if idx:

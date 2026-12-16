@@ -104,6 +104,30 @@ def test_cjk_trigram_and_short_like_search(cocomem_home: Paths) -> None:
         assert len(listed.hits) == 2
         assert all(h.snippet for h in listed.hits)
 
+        # Mixed AND/OR widening on LIKE fallback (matches FTS5 build_match semantics)
+        for sort_mode in (store.SORT_RANK, store.SORT_NEWEST):
+            or_widen = store.search(
+                reader, "记忆 缺失 OR 虚构", scope=Scope(project=APP), sort=sort_mode
+            )
+            assert or_widen.widened is True
+            assert [h.seq for h in or_widen.hits] == [0]
+        or_widen_list = store.search(
+            reader, "记忆 缺失 OR 虚构", scope=Scope(project=APP), listing=True
+        )
+        assert or_widen_list.widened is True
+        assert [h.seq for h in or_widen_list.hits] == [0]
+        # count=True must still NOT widen on mixed AND/OR
+        or_count = store.search(reader, "记忆 缺失 OR 虚构", scope=Scope(project=APP), count=True)
+        assert or_count.total == 0
+        # Pure OR query does not claim widened=True
+        pure_or = store.search(reader, "记忆 OR 虚构", scope=Scope(project=APP))
+        assert pure_or.widened is False
+        assert [h.seq for h in pure_or.hits] == [0]
+
+        # Very long repeated short-term LIKE query must not overflow SQLite expr depth
+        long_q = " ".join(["记忆"] * 1005)
+        assert seqs(long_q) == [0]
+
         # Whole-word English semantics preserved on events_fts (alpha != alphabet)
         assert seqs("alpha") == [2]
 
@@ -119,6 +143,17 @@ def test_t3_delegated_prompt_classified_as_task_and_agent_started() -> None:
         f"<user_request>\n{msg}\n</user_request>"
     )
     assert typed_text_kind(wrapped_msg, model.KIND_PROMPT) == model.KIND_TASK
+
+    # Negative cases: human quoting or asking about T3 delegated prompts must stay prompt
+    quoted_block = (
+        "请解释下面这段代码里的示例：\n```xml\n"
+        f"<user_request>\n{msg}\n</user_request>\n```"
+    )
+    assert typed_text_kind(quoted_block, model.KIND_PROMPT) == model.KIND_PROMPT
+    quoted_bare = f"为什么日志里会出现 {msg}"
+    assert typed_text_kind(quoted_bare, model.KIND_PROMPT) == model.KIND_PROMPT
+    incomplete_prefix = "[T3 Code: the agent in T3 thread 是什么意思？"
+    assert typed_text_kind(incomplete_prefix, model.KIND_PROMPT) == model.KIND_PROMPT
 
     # Codex rollout whose session_meta says thread_source="user", but turn 0 is T3 delegated
     rollout_lines = [

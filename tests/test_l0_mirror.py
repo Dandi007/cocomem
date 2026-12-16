@@ -6,41 +6,60 @@ import json
 import os
 import sqlite3
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePath
+
+from cocomem.adapters.antigravity import AntigravityAdapter
+from cocomem.adapters.codex import CodexAdapter
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "l0_mirror.sh"
 
 
-def _make_wal_sqlite(db_path: Path) -> None:
+def _open_active_wal_sqlite(db_path: Path) -> sqlite3.Connection:
+    """Create a WAL-mode SQLite DB and return a live open writer connection."""
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, body TEXT)")
     conn.execute("INSERT INTO sessions VALUES ('s1', '原始对话内容')")
     conn.commit()
-    # Keep a second writer transaction committed in WAL without explicit truncate
     conn.execute("INSERT INTO sessions VALUES ('s2', 'second row')")
     conn.commit()
-    conn.close()
+    return conn
 
 
-def test_l0_mirror_append_only_readonly_and_sqlite_backup(tmp_path: Path) -> None:
+def test_l0_mirror_lossless_snapshots_zst_shrink_and_adapters(tmp_path: Path) -> None:
     claude = tmp_path / "src" / "claude"
     (claude / "proj-a").mkdir(parents=True)
     claude_file = claude / "proj-a" / "sess1.jsonl"
-    claude_file.write_text('{"role":"user","text":"hello"}\n', encoding="utf-8")
+    original_claude_text = '{"role":"user","text":"hello world with longer original content"}\n'
+    claude_file.write_text(original_claude_text, encoding="utf-8")
     (claude / "proj-a" / "ignore.tmp").write_text("skip me", encoding="utf-8")
 
     codex = tmp_path / "src" / "codex"
     (codex / "sessions" / "2026" / "12").mkdir(parents=True)
     (codex / "archived_sessions").mkdir(parents=True)
+    zst_active_rel = PurePath(
+        "sessions/2026/12/rollout-2026-12-16-01a27d91-940d-7c80-b3c2-930100627f7f.jsonl.zst"
+    )
+    zst_arch_rel = PurePath(
+        "archived_sessions/rollout-2026-12-15-01a27d91-940d-7c80-b3c2-930100627f80.jsonl.zst"
+    )
+    assert CodexAdapter().session_id(zst_active_rel) is not None
+    assert CodexAdapter().session_id(zst_arch_rel) is not None
     (codex / "sessions" / "2026" / "12" / "rollout-1.jsonl").write_text("{}\n", encoding="utf-8")
-    (codex / "archived_sessions" / "rollout-old.jsonl").write_text("{}\n", encoding="utf-8")
+    (codex / zst_active_rel).write_bytes(b"fake-zst-active")
+    (codex / zst_arch_rel).write_bytes(b"fake-zst-archived")
     (codex / "logs_2.sqlite").write_text("tracing should not be copied", encoding="utf-8")
 
     t3_agy = tmp_path / "src" / "t3_agy"
-    (t3_agy / "hash1" / "antigravity-acp" / "brain" / "conv1" / ".system_generated" / "logs").mkdir(
-        parents=True
-    )
+    (
+        t3_agy
+        / "hash1"
+        / "antigravity-acp"
+        / "brain"
+        / "conv1"
+        / ".system_generated"
+        / "logs"
+    ).mkdir(parents=True)
     (
         t3_agy
         / "hash1"
@@ -60,7 +79,7 @@ def test_l0_mirror_append_only_readonly_and_sqlite_backup(tmp_path: Path) -> Non
     ).write_text('{"step":2}\n', encoding="utf-8")
 
     opencode_db = tmp_path / "src" / "opencode.db"
-    _make_wal_sqlite(opencode_db)
+    writer_conn = _open_active_wal_sqlite(opencode_db)
 
     mirror_dir = tmp_path / "mirror"
     env = dict(os.environ)
@@ -75,90 +94,143 @@ def test_l0_mirror_append_only_readonly_and_sqlite_backup(tmp_path: Path) -> Non
         }
     )
 
-    # 1. Dry run must not write anything to mirror_dir
-    dry = subprocess.run(
-        ["bash", str(SCRIPT), "--dry-run"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert dry.returncode == 0, dry.stderr
-    assert not mirror_dir.exists()
-
-    # Record source mtime before real mirror
-    orig_mtime_ns = claude_file.stat().st_mtime_ns
-    orig_db_mtime_ns = opencode_db.stat().st_mtime_ns
-
-    # 2. Real mirror run
-    res = subprocess.run(
-        ["bash", str(SCRIPT)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, res.stderr
-
-    # Source files must remain untouched
-    assert claude_file.stat().st_mtime_ns == orig_mtime_ns
-    assert opencode_db.stat().st_mtime_ns == orig_db_mtime_ns
-
-    # Verify expected files mirrored and non-L0 artifacts excluded
-    mirrored_claude = mirror_dir / "claude" / "projects" / "proj-a" / "sess1.jsonl"
-    assert mirrored_claude.is_file()
-    assert not (mirror_dir / "claude" / "projects" / "proj-a" / "ignore.tmp").exists()
-    assert (mirror_dir / "codex" / "sessions" / "2026" / "12" / "rollout-1.jsonl").is_file()
-    assert (mirror_dir / "codex" / "archived_sessions" / "rollout-old.jsonl").is_file()
-    assert not (mirror_dir / "codex" / "logs_2.sqlite").exists()
-    assert (
-        mirror_dir
-        / "t3_antigravity"
-        / "hash1"
-        / "antigravity-acp"
-        / "brain"
-        / "conv1"
-        / ".system_generated"
-        / "logs"
-        / "transcript_full.jsonl"
-    ).is_file()
-    assert not (
-        mirror_dir / "t3_antigravity" / "hash1" / "antigravity-acp" / "brain" / "conv1" / "big.png"
-    ).exists()
-    assert (
-        mirror_dir
-        / "standalone_antigravity"
-        / "conv2"
-        / ".system_generated"
-        / "logs"
-        / "transcript.jsonl"
-    ).is_file()
-
-    # Verify SQLite backup integrity & contents
-    backed_db = mirror_dir / "opencode" / "opencode.db"
-    assert backed_db.is_file()
-    chk = sqlite3.connect(backed_db)
     try:
-        assert chk.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        rows = chk.execute("SELECT id, body FROM sessions ORDER BY id").fetchall()
-        assert rows == [("s1", "原始对话内容"), ("s2", "second row")]
+        # 1. Dry run must not write anything to mirror_dir
+        dry = subprocess.run(
+            ["bash", str(SCRIPT), "--dry-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry.returncode == 0, dry.stderr
+        assert not mirror_dir.exists()
+
+        orig_mtime_ns = claude_file.stat().st_mtime_ns
+        orig_db_mtime_ns = opencode_db.stat().st_mtime_ns
+
+        # 2. Real mirror run while WAL writer connection is still open
+        res = subprocess.run(
+            ["bash", str(SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+
+        # Source files must remain untouched
+        assert claude_file.stat().st_mtime_ns == orig_mtime_ns
+        assert opencode_db.stat().st_mtime_ns == orig_db_mtime_ns
+
+        # Verify Claude + Codex (.jsonl and .jsonl.zst)
+        mirrored_claude = mirror_dir / "claude" / "projects" / "proj-a" / "sess1.jsonl"
+        assert mirrored_claude.is_file()
+        assert not (mirror_dir / "claude" / "projects" / "proj-a" / "ignore.tmp").exists()
+        assert (mirror_dir / "codex" / "sessions" / "2026" / "12" / "rollout-1.jsonl").is_file()
+        assert (mirror_dir / "codex" / zst_active_rel).read_bytes() == b"fake-zst-active"
+        assert (mirror_dir / "codex" / zst_arch_rel).read_bytes() == b"fake-zst-archived"
+        assert not (mirror_dir / "codex" / "logs_2.sqlite").exists()
+
+        # Verify Antigravity mirror paths satisfy AntigravityAdapter directly
+        agy_adapter = AntigravityAdapter()
+        sa_root = mirror_dir / "standalone_antigravity"
+        sa_rel = PurePath("brain/conv2/.system_generated/logs/transcript.jsonl")
+        assert (sa_root / sa_rel).is_file()
+        assert agy_adapter.is_dir_included(PurePath("brain"))
+        assert agy_adapter.is_dir_included(PurePath("brain/conv2"))
+        assert agy_adapter.session_id(sa_rel) == "conv2"
+
+        t3_file = (
+            mirror_dir
+            / "t3_antigravity"
+            / "hash1"
+            / "antigravity-acp"
+            / "brain"
+            / "conv1"
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        assert t3_file.is_file()
+        assert not (
+            mirror_dir
+            / "t3_antigravity"
+            / "hash1"
+            / "antigravity-acp"
+            / "brain"
+            / "conv1"
+            / "big.png"
+        ).exists()
+
+        # Verify OpenCode immutable snapshot + latest symlink
+        latest_db = mirror_dir / "opencode" / "opencode.db"
+        assert latest_db.is_symlink()
+        snaps_1 = sorted((mirror_dir / "opencode" / "snapshots").glob("opencode-*.db"))
+        assert len(snaps_1) == 1
+        chk1 = sqlite3.connect(latest_db)
+        try:
+            assert chk1.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert chk1.execute("SELECT id, body FROM sessions ORDER BY id").fetchall() == [
+                ("s1", "原始对话内容"),
+                ("s2", "second row"),
+            ]
+        finally:
+            chk1.close()
+
+        # Verify status JSON fields (ok, complete, skipped, failures)
+        status = json.loads((mirror_dir / "mirror-status.json").read_text(encoding="utf-8"))
+        assert status["ok"] is True
+        assert status["complete"] is True
+        assert status["failures"] == 0
+        assert status["skipped"] == 0
+        assert len(status["sources"]) == 5
+
+        # 3. OpenCode lossless invariant: deleting s1 upstream still preserves s1 in snapshot 1
+        writer_conn.execute("DELETE FROM sessions WHERE id = 's1'")
+        writer_conn.commit()
+        res_oc = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "opencode"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_oc.returncode == 0, res_oc.stderr
+        snaps_2 = sorted((mirror_dir / "opencode" / "snapshots").glob("opencode-*.db"))
+        assert len(snaps_2) == 2
+        with sqlite3.connect(snaps_1[0]) as old_snap:
+            assert old_snap.execute("SELECT id FROM sessions ORDER BY id").fetchall() == [
+                ("s1",),
+                ("s2",),
+            ]
+        with sqlite3.connect(latest_db) as cur_snap:
+            assert cur_snap.execute("SELECT id FROM sessions ORDER BY id").fetchall() == [("s2",)]
+
+        # 4. JSONL shrink guard: truncating upstream file preserves full copy in _preserved/
+        claude_file.write_text('{"short":1}\n', encoding="utf-8")
+        res_shrink = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "claude"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_shrink.returncode == 0, res_shrink.stderr
+        preserved = list((mirror_dir / "_preserved").rglob("sess1.jsonl"))
+        assert len(preserved) == 1
+        assert preserved[0].read_text(encoding="utf-8") == original_claude_text
+
+        # 5. Append-only deletion invariant: deleting source file keeps mirrored copy
+        claude_file.unlink()
+        res_del = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "claude"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_del.returncode == 0, res_del.stderr
+        assert mirrored_claude.is_file()
     finally:
-        chk.close()
-
-    # Verify status JSON
-    status = json.loads((mirror_dir / "mirror-status.json").read_text(encoding="utf-8"))
-    assert status["ok"] is True
-    assert status["failures"] == 0
-    assert len(status["sources"]) == 5
-
-    # 3. Append-only invariant: deleting source file must NOT delete mirrored file on next run
-    claude_file.unlink()
-    res2 = subprocess.run(
-        ["bash", str(SCRIPT), "--sources", "claude"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res2.returncode == 0, res2.stderr
-    assert mirrored_claude.is_file()
+        writer_conn.close()

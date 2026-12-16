@@ -13,6 +13,7 @@ PYTHON_BIN="${L0_PYTHON_BIN:-python3}"
 
 DRY_RUN=0
 SELECTED_SOURCES="claude,codex,t3_antigravity,standalone_antigravity,opencode"
+RUN_STAMP="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 usage() {
   cat <<'EOF'
@@ -64,11 +65,43 @@ fi
 
 STATUS_LINES=()
 FAILURES=0
+SKIPPED=0
 
 record_status() {
   local name="$1" state="$2" detail="$3"
   STATUS_LINES+=("${name}|${state}|${detail}")
+  if [[ "$state" == "skipped" ]]; then
+    SKIPPED=$((SKIPPED + 1))
+  elif [[ "$state" == "failed" ]]; then
+    FAILURES=$((FAILURES + 1))
+  fi
   printf '[l0_mirror] %-24s %-8s %s\n' "$name" "$state" "$detail"
+}
+
+# Preserve any existing mirrored file that would be overwritten by a smaller upstream
+# file (guards against upstream truncation or in-place rewrite). Normal append-only
+# growth (src_size >= dst_size) creates zero duplicate copies.
+preserve_shrunk_files() {
+  local label="$1" src="$2" dst="$3"
+  [[ -d "$dst" ]] || return 0
+  "$PYTHON_BIN" - "$src" "$dst" "${MIRROR_DIR}/_preserved/${RUN_STAMP}/${label}" <<'PY'
+import os
+import shutil
+import sys
+
+src_root, dst_root, preserve_root = sys.argv[1], sys.argv[2], sys.argv[3]
+for dirpath, _dirnames, filenames in os.walk(dst_root):
+    rel_dir = os.path.relpath(dirpath, dst_root)
+    for fname in filenames:
+        dst_file = os.path.join(dirpath, fname)
+        src_file = os.path.join(src_root, fname) if rel_dir == "." else os.path.join(src_root, rel_dir, fname)
+        if not os.path.isfile(src_file) or os.path.islink(dst_file):
+            continue
+        if os.path.getsize(src_file) < os.path.getsize(dst_file):
+            target = os.path.join(preserve_root, fname) if rel_dir == "." else os.path.join(preserve_root, rel_dir, fname)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy2(dst_file, target)
+PY
 }
 
 mirror_rsync_filtered() {
@@ -79,13 +112,19 @@ mirror_rsync_filtered() {
     return 0
   fi
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    mkdir -p "$dst"
+    if ! mkdir -p "$dst"; then
+      record_status "$name" "failed" "mkdir failed: $dst"
+      return 0
+    fi
+    if ! preserve_shrunk_files "$name" "$src" "$dst"; then
+      record_status "$name" "failed" "shrink-preserve failed: $dst"
+      return 0
+    fi
   fi
   if "${RSYNC_BASE[@]}" "$@" "${src%/}/" "${dst%/}/"; then
     record_status "$name" "ok" "$src -> $dst"
   else
     record_status "$name" "failed" "$src -> $dst"
-    FAILURES=$((FAILURES + 1))
   fi
 }
 
@@ -101,9 +140,16 @@ mirror_codex() {
     if [[ -d "${src}/${sub}" ]]; then
       local dst="${MIRROR_DIR}/codex/${sub}"
       if [[ "$DRY_RUN" -eq 0 ]]; then
-        mkdir -p "$dst"
+        if ! mkdir -p "$dst"; then
+          sub_failed=$((sub_failed + 1))
+          continue
+        fi
+        if ! preserve_shrunk_files "codex/${sub}" "${src}/${sub}" "$dst"; then
+          sub_failed=$((sub_failed + 1))
+          continue
+        fi
       fi
-      if "${RSYNC_BASE[@]}" --include='*/' --include='*.jsonl' --exclude='*' "${src}/${sub}/" "${dst}/"; then
+      if "${RSYNC_BASE[@]}" --include='*/' --include='*.jsonl' --include='*.jsonl.zst' --exclude='*' "${src}/${sub}/" "${dst}/"; then
         sub_ok=$((sub_ok + 1))
       else
         sub_failed=$((sub_failed + 1))
@@ -112,7 +158,6 @@ mirror_codex() {
   done
   if [[ "$sub_failed" -gt 0 ]]; then
     record_status "codex" "failed" "${src} (${sub_failed} subdirs failed)"
-    FAILURES=$((FAILURES + 1))
   elif [[ "$sub_ok" -eq 0 ]]; then
     record_status "codex" "skipped" "no sessions or archived_sessions under $src"
   else
@@ -123,24 +168,31 @@ mirror_codex() {
 mirror_opencode_sqlite() {
   local src="$OPENCODE_DB"
   local dst_dir="${MIRROR_DIR}/opencode"
-  local dst="${dst_dir}/opencode.db"
+  local snap_dir="${dst_dir}/snapshots"
+  local snap_name="opencode-${RUN_STAMP}.db"
+  local snap_path="${snap_dir}/${snap_name}"
+  local latest_link="${dst_dir}/opencode.db"
+
   if [[ ! -f "$src" ]]; then
     record_status "opencode" "skipped" "missing source db: $src"
     return 0
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    record_status "opencode" "dry-run" "sqlite online backup $src -> $dst"
+    record_status "opencode" "dry-run" "sqlite online snapshot $src -> $snap_path"
     return 0
   fi
-  mkdir -p "$dst_dir"
-  local tmp="${dst}.tmp.$$"
-  if "$PYTHON_BIN" - "$src" "$tmp" "$dst" <<'PY'
+  if ! mkdir -p "$snap_dir"; then
+    record_status "opencode" "failed" "mkdir failed: $snap_dir"
+    return 0
+  fi
+  local tmp="${snap_path}.tmp"
+  if "$PYTHON_BIN" - "$src" "$tmp" "$snap_path" "$latest_link" "snapshots/${snap_name}" <<'PY'
 import os
 import sqlite3
 import sys
 import urllib.parse
 
-src_path, tmp_path, dst_path = sys.argv[1], sys.argv[2], sys.argv[3]
+src_path, tmp_path, snap_path, latest_link, rel_target = sys.argv[1:6]
 src_uri = "file:" + urllib.parse.quote(os.path.abspath(src_path)) + "?mode=ro"
 src_conn = sqlite3.connect(src_uri, uri=True, timeout=15.0)
 try:
@@ -151,14 +203,20 @@ try:
         dst_conn.close()
 finally:
     src_conn.close()
-os.replace(tmp_path, dst_path)
+os.replace(tmp_path, snap_path)
+tmp_link = latest_link + f".tmp.{os.getpid()}"
+try:
+    os.unlink(tmp_link)
+except FileNotFoundError:
+    pass
+os.symlink(rel_target, tmp_link)
+os.replace(tmp_link, latest_link)
 PY
   then
-    record_status "opencode" "ok" "$src -> $dst"
+    record_status "opencode" "ok" "$src -> $snap_path (latest: $latest_link)"
   else
     rm -f "$tmp"
-    record_status "opencode" "failed" "$src -> $dst"
-    FAILURES=$((FAILURES + 1))
+    record_status "opencode" "failed" "$src -> $snap_path"
   fi
 }
 
@@ -177,7 +235,8 @@ if has_source "t3_antigravity"; then
 fi
 
 if has_source "standalone_antigravity"; then
-  mirror_rsync_filtered "standalone_antigravity" "$STANDALONE_AGY_DIR" "${MIRROR_DIR}/standalone_antigravity" \
+  # Preserve the `brain/` parent directory required by AntigravityAdapter.
+  mirror_rsync_filtered "standalone_antigravity" "$STANDALONE_AGY_DIR" "${MIRROR_DIR}/standalone_antigravity/brain" \
     --include='*/' --include='transcript*.jsonl' --exclude='*'
 fi
 
@@ -186,8 +245,8 @@ if has_source "opencode"; then
 fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
-  mkdir -p "$MIRROR_DIR"
-  "$PYTHON_BIN" - "${MIRROR_DIR}/mirror-status.json" "$FAILURES" "${STATUS_LINES[@]}" <<'PY'
+  if mkdir -p "$MIRROR_DIR" 2>/dev/null; then
+    "$PYTHON_BIN" - "${MIRROR_DIR}/mirror-status.json" "$FAILURES" "$SKIPPED" "${STATUS_LINES[@]}" <<'PY'
 import datetime
 import json
 import os
@@ -195,15 +254,18 @@ import sys
 
 out_path = sys.argv[1]
 failures = int(sys.argv[2])
+skipped = int(sys.argv[3])
 entries = []
-for line in sys.argv[3:]:
+for line in sys.argv[4:]:
     name, state, detail = line.split("|", 2)
     entries.append({"source": name, "state": state, "detail": detail})
 
 payload = {
     "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "ok": failures == 0,
+    "complete": failures == 0 and skipped == 0,
     "failures": failures,
+    "skipped": skipped,
     "sources": entries,
 }
 tmp = out_path + f".tmp.{os.getpid()}"
@@ -212,6 +274,9 @@ with open(tmp, "w", encoding="utf-8") as fh:
     fh.write("\n")
 os.replace(tmp, out_path)
 PY
+  else
+    FAILURES=$((FAILURES + 1))
+  fi
 fi
 
 if [[ "$FAILURES" -gt 0 ]]; then
