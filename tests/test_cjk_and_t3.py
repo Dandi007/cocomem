@@ -124,9 +124,24 @@ def test_cjk_trigram_and_short_like_search(cocomem_home: Paths) -> None:
         assert pure_or.widened is False
         assert [h.seq for h in pure_or.hits] == [0]
 
-        # Very long repeated short-term LIKE query must not overflow SQLite expr depth
+        # Very long repeated short-term LIKE query & mixed long+short query must not overflow depth
         long_q = " ".join(["记忆"] * 1005)
         assert seqs(long_q) == [0]
+        mixed_long_q = "记忆系统 " + " ".join(["记忆"] * 1005)
+        assert seqs(mixed_long_q) == [0]
+        assert store.search(reader, mixed_long_q, scope=Scope(project=APP), count=True).total == 1
+        assert (
+            len(
+                store.search(
+                    reader, mixed_long_q, scope=Scope(project=APP), sort=store.SORT_NEWEST
+                ).hits
+            )
+            == 1
+        )
+        assert (
+            len(store.search(reader, mixed_long_q, scope=Scope(project=APP), listing=True).hits)
+            == 1
+        )
 
         # Whole-word English semantics preserved on events_fts (alpha != alphabet)
         assert seqs("alpha") == [2]
@@ -154,6 +169,18 @@ def test_t3_delegated_prompt_classified_as_task_and_agent_started() -> None:
     assert typed_text_kind(quoted_bare, model.KIND_PROMPT) == model.KIND_PROMPT
     incomplete_prefix = "[T3 Code: the agent in T3 thread 是什么意思？"
     assert typed_text_kind(incomplete_prefix, model.KIND_PROMPT) == model.KIND_PROMPT
+    wrapped_human_quoting_xml = (
+        "<t3_code_instructions>outer rules</t3_code_instructions>\n\n"
+        "<user_request>\n请帮我解释这个 XML 示例：\n"
+        "<t3_code_instructions>inner</t3_code_instructions>\n"
+        f"<user_request>\n{msg}\n</user_request>\n</user_request>"
+    )
+    assert typed_text_kind(wrapped_human_quoting_xml, model.KIND_PROMPT) == model.KIND_PROMPT
+    same_line_question = (
+        '[T3 Code: the agent in T3 thread "abc-123" sent this message, not the user.] '
+        "这行是什么意思？"
+    )
+    assert typed_text_kind(same_line_question, model.KIND_PROMPT) == model.KIND_PROMPT
 
     # Codex rollout whose session_meta says thread_source="user", but turn 0 is T3 delegated
     rollout_lines = [

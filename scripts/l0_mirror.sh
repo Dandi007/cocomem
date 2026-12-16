@@ -78,27 +78,69 @@ record_status() {
   printf '[l0_mirror] %-24s %-8s %s\n' "$name" "$state" "$detail"
 }
 
-# Preserve any existing mirrored file that would be overwritten by a smaller upstream
-# file (guards against upstream truncation or in-place rewrite). Normal append-only
-# growth (src_size >= dst_size) creates zero duplicate copies.
-preserve_shrunk_files() {
-  local label="$1" src="$2" dst="$3"
+# Preserve any existing mirrored file before rsync would overwrite it non-append-only
+# (truncation, same-size rewrite, or truncate-and-regrow). Normal append-only growth
+# (existing mirrored bytes are a prefix of upstream bytes) creates zero duplicate copies.
+# When move_vanished=1 (used for Codex active sessions/), files removed upstream are moved
+# into _preserved/ so stale .jsonl copies cannot shadow newer archived .jsonl.zst files.
+preserve_non_append_files() {
+  local label="$1" src="$2" dst="$3" move_vanished="${4:-0}"
   [[ -d "$dst" ]] || return 0
-  "$PYTHON_BIN" - "$src" "$dst" "${MIRROR_DIR}/_preserved/${RUN_STAMP}/${label}" <<'PY'
+  "$PYTHON_BIN" - "$src" "$dst" "${MIRROR_DIR}/_preserved/${RUN_STAMP}/${label}" "$move_vanished" <<'PY'
 import os
 import shutil
 import sys
 
-src_root, dst_root, preserve_root = sys.argv[1], sys.argv[2], sys.argv[3]
+src_root, dst_root, preserve_root, move_vanished = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3],
+    sys.argv[4] == "1",
+)
+CHUNK = 65536
+
+
+def is_prefix(prefix_path: str, full_path: str) -> bool:
+    dst_size = os.path.getsize(prefix_path)
+    src_size = os.path.getsize(full_path)
+    if src_size < dst_size:
+        return False
+    with open(prefix_path, "rb") as df, open(full_path, "rb") as sf:
+        remaining = dst_size
+        while remaining > 0:
+            n = min(CHUNK, remaining)
+            if df.read(n) != sf.read(n):
+                return False
+            remaining -= n
+    return True
+
+
 for dirpath, _dirnames, filenames in os.walk(dst_root):
     rel_dir = os.path.relpath(dirpath, dst_root)
     for fname in filenames:
         dst_file = os.path.join(dirpath, fname)
-        src_file = os.path.join(src_root, fname) if rel_dir == "." else os.path.join(src_root, rel_dir, fname)
-        if not os.path.isfile(src_file) or os.path.islink(dst_file):
+        if os.path.islink(dst_file):
             continue
-        if os.path.getsize(src_file) < os.path.getsize(dst_file):
-            target = os.path.join(preserve_root, fname) if rel_dir == "." else os.path.join(preserve_root, rel_dir, fname)
+        src_file = (
+            os.path.join(src_root, fname)
+            if rel_dir == "."
+            else os.path.join(src_root, rel_dir, fname)
+        )
+        target = (
+            os.path.join(preserve_root, fname)
+            if rel_dir == "."
+            else os.path.join(preserve_root, rel_dir, fname)
+        )
+        if not os.path.isfile(src_file):
+            if move_vanished:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.move(dst_file, target)
+            continue
+        dst_st = os.stat(dst_file)
+        src_st = os.stat(src_file)
+        if dst_st.st_size == src_st.st_size and dst_st.st_mtime_ns == src_st.st_mtime_ns:
+            continue
+        if not is_prefix(dst_file, src_file):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copy2(dst_file, target)
 PY
@@ -116,8 +158,8 @@ mirror_rsync_filtered() {
       record_status "$name" "failed" "mkdir failed: $dst"
       return 0
     fi
-    if ! preserve_shrunk_files "$name" "$src" "$dst"; then
-      record_status "$name" "failed" "shrink-preserve failed: $dst"
+    if ! preserve_non_append_files "$name" "$src" "$dst" 0; then
+      record_status "$name" "failed" "non-append preserve failed: $dst"
       return 0
     fi
   fi
@@ -139,12 +181,18 @@ mirror_codex() {
   for sub in sessions archived_sessions; do
     if [[ -d "${src}/${sub}" ]]; then
       local dst="${MIRROR_DIR}/codex/${sub}"
+      local move_vanished=0
+      # Move vanished active sessions/ files into _preserved/ so stale .jsonl copies
+      # never shadow newer compressed archived_sessions/*.jsonl.zst for the same UUID.
+      if [[ "$sub" == "sessions" ]]; then
+        move_vanished=1
+      fi
       if [[ "$DRY_RUN" -eq 0 ]]; then
         if ! mkdir -p "$dst"; then
           sub_failed=$((sub_failed + 1))
           continue
         fi
-        if ! preserve_shrunk_files "codex/${sub}" "${src}/${sub}" "$dst"; then
+        if ! preserve_non_append_files "codex/${sub}" "${src}/${sub}" "$dst" "$move_vanished"; then
           sub_failed=$((sub_failed + 1))
           continue
         fi
@@ -171,6 +219,7 @@ mirror_opencode_sqlite() {
   local snap_dir="${dst_dir}/snapshots"
   local snap_name="opencode-${RUN_STAMP}.db"
   local snap_path="${snap_dir}/${snap_name}"
+  local legacy_path="${snap_dir}/opencode-legacy-${RUN_STAMP}.db"
   local latest_link="${dst_dir}/opencode.db"
 
   if [[ ! -f "$src" ]]; then
@@ -186,13 +235,13 @@ mirror_opencode_sqlite() {
     return 0
   fi
   local tmp="${snap_path}.tmp"
-  if "$PYTHON_BIN" - "$src" "$tmp" "$snap_path" "$latest_link" "snapshots/${snap_name}" <<'PY'
+  if "$PYTHON_BIN" - "$src" "$tmp" "$snap_path" "$latest_link" "snapshots/${snap_name}" "$legacy_path" <<'PY'
 import os
 import sqlite3
 import sys
 import urllib.parse
 
-src_path, tmp_path, snap_path, latest_link, rel_target = sys.argv[1:6]
+src_path, tmp_path, snap_path, latest_link, rel_target, legacy_path = sys.argv[1:7]
 src_uri = "file:" + urllib.parse.quote(os.path.abspath(src_path)) + "?mode=ro"
 src_conn = sqlite3.connect(src_uri, uri=True, timeout=15.0)
 try:
@@ -204,6 +253,10 @@ try:
 finally:
     src_conn.close()
 os.replace(tmp_path, snap_path)
+# Upgrade path: if latest_link is a legacy regular file (not a symlink), preserve it as
+# an immutable snapshot before switching latest_link to a symlink.
+if os.path.exists(latest_link) and not os.path.islink(latest_link):
+    os.replace(latest_link, legacy_path)
 tmp_link = latest_link + f".tmp.{os.getpid()}"
 try:
     os.unlink(tmp_link)

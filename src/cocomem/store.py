@@ -991,8 +991,9 @@ def search(
     base_filters = _Where(list(filters.clauses), list(filters.params))
     base_scoped = _Where(list(filters.clauses), list(filters.params))
     _add_project(base_scoped, scope.project)
-    for term in cjk_short_terms:
-        filters.add("e.text LIKE ? ESCAPE '\\'", f"%{_like_escape(term)}%")
+    if cjk_short_terms:
+        short_clause, short_params = _like_clause(cjk_short_terms)
+        filters.add(short_clause, *short_params)
     scoped = _Where(list(filters.clauses), list(filters.params))
     _add_project(scoped, scope.project)
 

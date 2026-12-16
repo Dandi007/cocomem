@@ -207,21 +207,92 @@ def test_l0_mirror_lossless_snapshots_zst_shrink_and_adapters(tmp_path: Path) ->
         with sqlite3.connect(latest_db) as cur_snap:
             assert cur_snap.execute("SELECT id FROM sessions ORDER BY id").fetchall() == [("s2",)]
 
-        # 4. JSONL shrink guard: truncating upstream file preserves full copy in _preserved/
-        claude_file.write_text('{"short":1}\n', encoding="utf-8")
-        res_shrink = subprocess.run(
+        # 4. JSONL append vs non-append rewrite (same-size & regrow-larger) preservation
+        # 4a. Normal append must create zero _preserved copies
+        appended_text = original_claude_text + '{"role":"assistant","text":"reply"}\n'
+        claude_file.write_text(appended_text, encoding="utf-8")
+        res_append = subprocess.run(
             ["bash", str(SCRIPT), "--sources", "claude"],
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res_shrink.returncode == 0, res_shrink.stderr
+        assert res_append.returncode == 0, res_append.stderr
+        assert not (mirror_dir / "_preserved").exists()
+
+        # 4b. Non-append rewrite that is LARGER than previous copy still preserves old copy
+        rewritten_larger = '{"rewritten":true,"pad":"' + ("X" * len(appended_text)) + '"}\n'
+        assert len(rewritten_larger) > len(appended_text)
+        claude_file.write_text(rewritten_larger, encoding="utf-8")
+        res_rewrite = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "claude"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_rewrite.returncode == 0, res_rewrite.stderr
         preserved = list((mirror_dir / "_preserved").rglob("sess1.jsonl"))
         assert len(preserved) == 1
-        assert preserved[0].read_text(encoding="utf-8") == original_claude_text
+        assert preserved[0].read_text(encoding="utf-8") == appended_text
 
-        # 5. Append-only deletion invariant: deleting source file keeps mirrored copy
+        # 5. Codex active .jsonl archived to .jsonl.zst: active mirror must not shadow .zst
+        codex_uuid = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+        active_rel = PurePath(f"sessions/2026/12/rollout-2026-12-16-{codex_uuid}.jsonl")
+        arch_rel = PurePath(f"archived_sessions/rollout-2026-12-16-{codex_uuid}.jsonl.zst")
+        (codex / active_rel).write_text('{"line":1}\n', encoding="utf-8")
+        r_c1 = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "codex"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_c1.returncode == 0, r_c1.stderr
+        assert (mirror_dir / "codex" / active_rel).is_file()
+
+        # Upstream rotates session: removes active .jsonl, writes archived .jsonl.zst
+        (codex / active_rel).unlink()
+        (codex / arch_rel).write_bytes(b"full-compressed-rollout")
+        r_c2 = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "codex"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_c2.returncode == 0, r_c2.stderr
+        assert not (mirror_dir / "codex" / active_rel).exists()
+        assert (mirror_dir / "codex" / arch_rel).read_bytes() == b"full-compressed-rollout"
+        preserved_codex = list((mirror_dir / "_preserved").rglob(f"*{codex_uuid}.jsonl"))
+        assert len(preserved_codex) == 1
+        assert preserved_codex[0].read_text(encoding="utf-8") == '{"line":1}\n'
+
+        # 6. OpenCode legacy plain-file upgrade must preserve old opencode.db before symlinking
+        legacy_mirror = tmp_path / "legacy_mirror"
+        (legacy_mirror / "opencode").mkdir(parents=True)
+        legacy_db = legacy_mirror / "opencode" / "opencode.db"
+        with sqlite3.connect(legacy_db) as lc:
+            lc.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+            lc.execute("INSERT INTO sessions VALUES ('legacy-only')")
+            lc.commit()
+        env_legacy = dict(env, L0_MIRROR_DIR=str(legacy_mirror))
+        r_leg = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "opencode"],
+            env=env_legacy,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_leg.returncode == 0, r_leg.stderr
+        assert legacy_db.is_symlink()
+        legacy_snaps = list((legacy_mirror / "opencode" / "snapshots").glob("opencode-legacy-*.db"))
+        assert len(legacy_snaps) == 1
+        with sqlite3.connect(legacy_snaps[0]) as lchk:
+            assert lchk.execute("SELECT id FROM sessions").fetchall() == [("legacy-only",)]
+
+        # 7. Append-only deletion invariant for Claude: deleting source keeps mirrored copy
         claude_file.unlink()
         res_del = subprocess.run(
             ["bash", str(SCRIPT), "--sources", "claude"],
