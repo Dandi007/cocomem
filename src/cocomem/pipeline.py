@@ -445,6 +445,11 @@ async def _mount_tables() -> SessionTables:
                 columns=list(schema.FTS_COLUMNS),
                 tokenize=schema.FTS_TOKENIZE,
             )
+            target.declare_fts_index(
+                name=schema.FTS_TRIGRAM_TABLE,
+                columns=list(schema.FTS_COLUMNS),
+                tokenize=schema.FTS_TRIGRAM_TOKENIZE,
+            )
         if t.name == schema.VIEW_BASE_TABLE:
             for view, (select, _doc) in schema.VIEWS.items():
                 target.declare_sql_command_attachment(

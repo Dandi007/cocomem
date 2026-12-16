@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import Any, Protocol, runtime_checkable
 
-from cocomem.model import KIND_AGENT_MESSAGE, KIND_INJECTED, RawSession
+from cocomem.model import KIND_AGENT_MESSAGE, KIND_INJECTED, KIND_TASK, RawSession
 
 
 class _Reader(Protocol):
@@ -235,6 +235,34 @@ _OPEN_TAG_RE = re.compile(r"<([A-Za-z][\w-]*)(?:\s[^<>]*)?>")
 _BLANK_LINE_RE = re.compile(r"\n[ \t\r]*\n")
 _REFERENCED_SESSION_HEADER = "[Referenced session:"
 _SESSION_MESSAGE_HEADER = "[Message from session:"
+_T3_DELEGATED_LINE_RE = re.compile(
+    r'^\[T3 Code: the agent in T3 thread "[^"\r\n]+" sent this message, not the user\.\]'
+    r"[ \t]*(?:\r?\n|$)"
+)
+_T3_INSTR_OPEN = "<t3_code_instructions>"
+_T3_INSTR_CLOSE = "</t3_code_instructions>"
+_T3_USER_REQ_OPEN = "<user_request>"
+
+
+def _is_t3_delegated_text(start: str) -> bool:
+    """True only when ``start`` begins with a genuine T3 delegated header.
+
+    Strips at most one leading ``<t3_code_instructions>...</t3_code_instructions>`` block
+    (stopping at the first closing tag so quoted examples inside the user body cannot be
+    matched) followed by ``<user_request>``, or a bare leading ``<user_request>``.
+    """
+    rest = start
+    if rest.startswith(_T3_INSTR_OPEN):
+        close_idx = rest.find(_T3_INSTR_CLOSE, len(_T3_INSTR_OPEN))
+        if close_idx < 0:
+            return False
+        rest = rest[close_idx + len(_T3_INSTR_CLOSE) :].lstrip()
+        if not rest.startswith(_T3_USER_REQ_OPEN):
+            return False
+        rest = rest[len(_T3_USER_REQ_OPEN) :].lstrip()
+    elif rest.startswith(_T3_USER_REQ_OPEN):
+        rest = rest[len(_T3_USER_REQ_OPEN) :].lstrip()
+    return _T3_DELEGATED_LINE_RE.match(rest) is not None
 _INTERRUPT_NOTE = "[Request interrupted by"
 
 
@@ -304,6 +332,8 @@ def typed_text_kind(text: str, typed_kind: str) -> str:
     start = text.lstrip()
     if start.startswith(_SESSION_MESSAGE_HEADER):
         return KIND_AGENT_MESSAGE
+    if _is_t3_delegated_text(start):
+        return KIND_TASK
     if start.startswith(_INTERRUPT_NOTE):
         return KIND_INJECTED
     return typed_kind
