@@ -558,6 +558,31 @@ class SearchResult:
 
 
 _QUERY_PART = re.compile(r'"([^"]*)"(\*?)|(\S+)')
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _has_cjk(text: str) -> bool:
+    return _CJK_RE.search(text) is not None
+
+
+def _raw_query_parts(query: str) -> list[str | None]:
+    """The bare terms of a plain query (quotes and trailing * stripped), None for OR."""
+    parts: list[str | None] = []
+    for found in _QUERY_PART.finditer(query.replace("\x00", " ")):
+        phrase, _star, word = found.group(1), found.group(2), found.group(3)
+        if word is None:
+            if _has_token(phrase):
+                parts.append(phrase)
+        elif word == "OR":
+            if parts and parts[-1] is not None:
+                parts.append(None)
+        else:
+            bare = word.rstrip("*")
+            if _has_token(bare):
+                parts.append(bare)
+    if parts and parts[-1] is None:
+        parts.pop()
+    return parts
 
 
 def _has_token(text: str) -> bool:
@@ -628,56 +653,57 @@ _WEIGHT_SQL = (
     + " ELSE 1.0 END"
 )
 
-_MATCH_FROM = f"""
-    FROM {schema.FTS_TABLE}
-    JOIN events e ON e.rowid = {schema.FTS_TABLE}.rowid
+def _match_from(fts: str) -> str:
+    return f"""
+    FROM {fts}
+    JOIN events e ON e.rowid = {fts}.rowid
     JOIN sessions s ON s.source = e.source AND s.session_id = e.session_id
-    WHERE {schema.FTS_TABLE} MATCH ?"""
+    WHERE {fts} MATCH ?"""
 
-# The window is chosen by bm25 then rowid, and ordered by weighted score, then time (newest
-# first), then address. Both orders are total, so the pages of one query never overlap.
-_WINDOW_SQL = f"""
+
+def _window_sql(fts: str) -> str:
+    return f"""
 WITH win AS (
-    SELECT e.rowid AS rid, bm25({schema.FTS_TABLE}) AS score, e.source, e.session_id, e.seq,
+    SELECT e.rowid AS rid, bm25({fts}) AS score, e.source, e.session_id, e.seq,
            e.block, e.turn, e.kind, e.tool, e.ts, s.project_name, s.title
-    {_MATCH_FROM}{{filters}}
-    ORDER BY bm25({schema.FTS_TABLE}), e.rowid
+    {_match_from(fts)}{{filters}}
+    ORDER BY bm25({fts}), e.rowid
     LIMIT {SEARCH_WINDOW}
 )
 SELECT * FROM win ORDER BY score * {_WEIGHT_SQL}, ts DESC, source, session_id, seq, block
 """
 
-# Every match in time order, with no window. Events of one time are in the order of their
-# addresses, so the order is total and pages never overlap. Newest first is oldest first
-# reversed, except that events with no time come last in both.
-_SORTED_SQL = f"""
+
+def _sorted_sql(fts: str) -> str:
+    return f"""
 SELECT e.rowid AS rid, e.source, e.session_id, e.seq, e.block, e.turn, e.kind, e.tool, e.ts,
        s.project_name, s.title
-{_MATCH_FROM}{{filters}}
+{_match_from(fts)}{{filters}}
 ORDER BY {{order}}
 LIMIT ? OFFSET ?
 """
+
+
 _SORT_ORDERS = {
     SORT_NEWEST: "e.ts IS NULL, e.ts DESC, e.source DESC, e.session_id DESC, e.seq DESC, "
     "e.block DESC",
     SORT_OLDEST: "e.ts IS NULL, e.ts, e.source, e.session_id, e.seq, e.block",
 }
-# The matches with a topic first, by the bm25 score of the topic (an FTS5 expression, its
-# words joined with OR, so that no one word is needed), then the matches without it, each
-# in time order. The topic is scored once over the whole index and kept (MATERIALIZED): a
-# bm25() looked up for one row at a time would count every row of each topic word again.
-_TOPICAL_SQL = f"""
+
+
+def _topical_sql(fts: str) -> str:
+    return f"""
 WITH topical(rid, score) AS MATERIALIZED (
-    SELECT rowid, bm25({schema.FTS_TABLE}) FROM {schema.FTS_TABLE}
-    WHERE {schema.FTS_TABLE} MATCH ?
+    SELECT rowid, bm25({fts}) FROM {fts}
+    WHERE {fts} MATCH ?
 )
 SELECT e.rowid AS rid, e.source, e.session_id, e.seq, e.block, e.turn, e.kind, e.tool, e.ts,
        s.project_name, s.title
-FROM {schema.FTS_TABLE}
-JOIN events e ON e.rowid = {schema.FTS_TABLE}.rowid
+FROM {fts}
+JOIN events e ON e.rowid = {fts}.rowid
 JOIN sessions s ON s.source = e.source AND s.session_id = e.session_id
 LEFT JOIN topical t ON t.rid = e.rowid
-WHERE {schema.FTS_TABLE} MATCH ?{{filters}}
+WHERE {fts} MATCH ?{{filters}}
 ORDER BY t.score IS NULL, t.score, {{order}}
 LIMIT ? OFFSET ?
 """
@@ -896,10 +922,42 @@ def search(
     )
     if scope.project is not None and scope.project_given:
         _check_project(reader, scope.project)
+    fts_table = schema.FTS_TABLE
+    cjk_short_terms: list[str] = []
+    cjk_like_parts: list[str | None] | None = None
+    cjk_widen_terms: list[str] = []
     if instructions:
         strict, wider = INSTRUCTION_MATCH, None
     elif fts_syntax:
         strict, wider = query.strip(), None
+    elif _has_cjk(query):
+        raw_parts = _raw_query_parts(query)
+        raw_terms = [p for p in raw_parts if p is not None]
+        if not raw_terms:
+            strict, wider = "", None
+        else:
+            has_or = None in raw_parts
+            long_terms = [t for t in raw_terms if len(t) >= 3]
+            short_terms = [t for t in raw_terms if len(t) < 3]
+            if long_terms and (not has_or or not short_terms):
+                fts_table = schema.FTS_TRIGRAM_TABLE
+                if has_or:
+                    strict = " ".join("OR" if p is None else _fts_string(p) for p in raw_parts)
+                    widened = " OR ".join(_fts_string(t) for t in raw_terms)
+                    wider = widened if len(raw_terms) > 1 and widened != strict else None
+                else:
+                    strict = " ".join(_fts_string(t) for t in long_terms)
+                    cjk_short_terms = short_terms
+                    if short_terms:
+                        wider = None
+                        if len(raw_terms) > 1:
+                            cjk_widen_terms = raw_terms
+                    else:
+                        widened = " OR ".join(_fts_string(t) for t in long_terms)
+                        wider = widened if len(long_terms) > 1 and widened != strict else None
+            else:
+                strict, wider = "__cjk_like__", None
+                cjk_like_parts = raw_parts
     else:
         strict, wider = build_match(query)
     if not strict:
@@ -930,6 +988,11 @@ def search(
         filters.add(*_flat(_file_clause("e", file, by_turn=True)))
     if tool is not None:
         filters.add("e.tool = ?", tool)
+    base_filters = _Where(list(filters.clauses), list(filters.params))
+    base_scoped = _Where(list(filters.clauses), list(filters.params))
+    _add_project(base_scoped, scope.project)
+    for term in cjk_short_terms:
+        filters.add("e.text LIKE ? ESCAPE '\\'", f"%{_like_escape(term)}%")
     scoped = _Where(list(filters.clauses), list(filters.params))
     _add_project(scoped, scope.project)
 
@@ -953,6 +1016,25 @@ def search(
     def next_page(at: int) -> str:
         return command(sort=sort, listing=True, max_chars=list_chars, offset=at)
 
+    if cjk_like_parts is not None:
+        return _search_like(
+            reader,
+            cjk_like_parts,
+            scoped=base_scoped,
+            filters=base_filters,
+            scope=scope,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+            counting=counting,
+            count_by=count_by,
+            listing=listing,
+            list_chars=list_chars,
+            result=result,
+            command=command,
+            next_page=next_page,
+        )
+
     rows: list[sqlite3.Row] = []
     snippets: dict[int, str] = {}
     try:
@@ -960,9 +1042,9 @@ def search(
         if counting:
             # A count is of the events that have all the words: it is never widened.
             if count_by is None:
-                result.total = _count_all(reader, match, scoped)
+                result.total = _count_all(reader, match, scoped, fts=fts_table)
             else:
-                groups = _count_groups(reader, match, scoped, count_by)
+                groups = _count_groups(reader, match, scoped, count_by, fts=fts_table)
                 result.total = sum(g.count for g in groups)
                 result.n_groups = len(groups)
                 result.groups = groups[:limit]
@@ -971,25 +1053,77 @@ def search(
                         group.short_id = short_id(reader, group.key or "")
             found = bool(result.total)
         elif sort == SORT_RANK:
-            rows = _window(reader, match, scoped)
+            rows = _window(reader, match, scoped, fts=fts_table)
             if not rows and wider is not None:
                 match = wider
-                rows = _window(reader, match, scoped)
+                rows = _window(reader, match, scoped, fts=fts_table)
                 result.widened = True
+            elif not rows and cjk_widen_terms:
+                or_parts: list[str | None] = []
+                for idx, term in enumerate(cjk_widen_terms):
+                    if idx:
+                        or_parts.append(None)
+                    or_parts.append(term)
+                result.widened = True
+                return _search_like(
+                    reader,
+                    or_parts,
+                    scoped=base_scoped,
+                    filters=base_filters,
+                    scope=scope,
+                    sort=sort,
+                    limit=limit,
+                    offset=offset,
+                    counting=counting,
+                    count_by=count_by,
+                    listing=listing,
+                    list_chars=list_chars,
+                    result=result,
+                    command=command,
+                    next_page=next_page,
+                    allow_widen=False,
+                )
             result.total_in_window = len(rows)
             found = bool(rows)
             rows = rows[offset : offset + limit]
         else:
-            result.total = _count_all(reader, match, scoped)
+            result.total = _count_all(reader, match, scoped, fts=fts_table)
             if not result.total and wider is not None:
                 match = wider
-                result.total = _count_all(reader, match, scoped)
+                result.total = _count_all(reader, match, scoped, fts=fts_table)
                 result.widened = True
+            elif not result.total and cjk_widen_terms:
+                or_parts = []
+                for idx, term in enumerate(cjk_widen_terms):
+                    if idx:
+                        or_parts.append(None)
+                    or_parts.append(term)
+                result.widened = True
+                return _search_like(
+                    reader,
+                    or_parts,
+                    scoped=base_scoped,
+                    filters=base_filters,
+                    scope=scope,
+                    sort=sort,
+                    limit=limit,
+                    offset=offset,
+                    counting=counting,
+                    count_by=count_by,
+                    listing=listing,
+                    list_chars=list_chars,
+                    result=result,
+                    command=command,
+                    next_page=next_page,
+                    allow_widen=False,
+                )
             result.total_in_window = min(result.total, SEARCH_WINDOW)
             found = bool(result.total)
             if found and instructions:
                 if topic:
-                    result.n_topical = _count_all(reader, f"({match}) AND ({topic})", scoped)
+                    result.n_topical = _count_all(
+                        reader, f"({match}) AND ({topic})", scoped, fts=fts_table
+                    )
                 # The first line says what is listed, and the last one gives the next page:
                 # both take part of the budget, so that a page stays within it.
                 frame = (
@@ -1008,20 +1142,23 @@ def search(
                     tokens=INSTRUCTION_SNIPPET_TOKENS,
                     chars=INSTRUCTION_SNIPPET_CHARS,
                     show_kind=False,
+                    fts=fts_table,
                 )
             elif found and listing:
-                rows, snippets = _listed(reader, match, scoped, sort, offset, list_chars)
+                rows, snippets = _listed(
+                    reader, match, scoped, sort, offset, list_chars, fts=fts_table
+                )
             elif found:
                 rows = reader.conn.execute(
-                    _SORTED_SQL.format(filters=scoped.sql(), order=_SORT_ORDERS[sort]),
+                    _sorted_sql(fts_table).format(filters=scoped.sql(), order=_SORT_ORDERS[sort]),
                     [match, *scoped.params, limit, offset],
                 ).fetchall()
         if not found and scope.project is not None:
-            result.other_projects_hits = _count_matches(reader, strict, filters)
+            result.other_projects_hits = _count_matches(reader, strict, filters, fts=fts_table)
             if not result.other_projects_hits and wider is not None and not counting:
-                result.other_projects_hits = _count_matches(reader, wider, filters)
+                result.other_projects_hits = _count_matches(reader, wider, filters, fts=fts_table)
         if not listing:
-            snippets = _snippets(reader, match, [r["rid"] for r in rows])
+            snippets = _snippets(reader, match, [r["rid"] for r in rows], fts=fts_table)
     except sqlite3.OperationalError as e:
         if not _is_fts_error(e):
             raise
@@ -1105,6 +1242,7 @@ def _listed(
     tokens: int = LIST_SNIPPET_TOKENS,
     chars: int = LIST_SNIPPET_CHARS,
     show_kind: bool = True,
+    fts: str = schema.FTS_TABLE,
 ) -> tuple[list[sqlite3.Row], dict[int, str]]:
     """The matches from ``offset`` on, in time order, with their short snippets.
 
@@ -1116,7 +1254,7 @@ def _listed(
     rows: list[sqlite3.Row] = []
     snippets: dict[int, str] = {}
     used = 0
-    sql = _TOPICAL_SQL if topic else _SORTED_SQL
+    sql = _topical_sql(fts) if topic else _sorted_sql(fts)
     cursor = reader.conn.execute(
         sql.format(filters=filters.sql(), order=_SORT_ORDERS[sort]),
         # LIMIT -1: no limit
@@ -1124,7 +1262,9 @@ def _listed(
     )
     try:
         while batch := cursor.fetchmany(_LIST_BATCH):
-            found = _snippets(reader, match, [r["rid"] for r in batch], tokens=tokens, chars=chars)
+            found = _snippets(
+                reader, match, [r["rid"] for r in batch], tokens=tokens, chars=chars, fts=fts
+            )
             for r in batch:
                 snippet = found.get(r["rid"], "")
                 cost = (
@@ -1149,27 +1289,37 @@ def _flat(clause: tuple[str, list[Any]]) -> list[Any]:
     return [clause[0], *clause[1]]
 
 
-def _window(reader: Reader, match: str, filters: _Where) -> list[sqlite3.Row]:
-    sql = _WINDOW_SQL.format(filters=filters.sql())
+def _window(
+    reader: Reader, match: str, filters: _Where, *, fts: str = schema.FTS_TABLE
+) -> list[sqlite3.Row]:
+    sql = _window_sql(fts).format(filters=filters.sql())
     return reader.conn.execute(sql, [match, *filters.params]).fetchall()
 
 
-def _count_matches(reader: Reader, match: str, filters: _Where) -> int:
-    sql = f"SELECT count(*) FROM (SELECT 1 {_MATCH_FROM}{filters.sql()} LIMIT {SEARCH_WINDOW})"
+def _count_matches(
+    reader: Reader, match: str, filters: _Where, *, fts: str = schema.FTS_TABLE
+) -> int:
+    sql = (
+        f"SELECT count(*) FROM (SELECT 1 {_match_from(fts)}{filters.sql()} LIMIT {SEARCH_WINDOW})"
+    )
     return int(reader.conn.execute(sql, [match, *filters.params]).fetchone()[0])
 
 
-def _count_all(reader: Reader, match: str, filters: _Where) -> int:
+def _count_all(
+    reader: Reader, match: str, filters: _Where, *, fts: str = schema.FTS_TABLE
+) -> int:
     """The exact number of matching events, however many there are."""
-    sql = f"SELECT count(*) {_MATCH_FROM}{filters.sql()}"
+    sql = f"SELECT count(*) {_match_from(fts)}{filters.sql()}"
     return int(reader.conn.execute(sql, [match, *filters.params]).fetchone()[0])
 
 
-def _count_groups(reader: Reader, match: str, filters: _Where, by: str) -> list[SearchGroup]:
+def _count_groups(
+    reader: Reader, match: str, filters: _Where, by: str, *, fts: str = schema.FTS_TABLE
+) -> list[SearchGroup]:
     """Every group that has a matching event, with its exact count, in the order shown."""
     group_by, selected, order = _COUNT_GROUPS[by]
     rows = reader.conn.execute(
-        f"SELECT {selected}, count(*) AS n {_MATCH_FROM}{filters.sql()} "
+        f"SELECT {selected}, count(*) AS n {_match_from(fts)}{filters.sql()} "
         f"GROUP BY {group_by} ORDER BY {order}",
         [match, *filters.params],
     ).fetchall()
@@ -1195,16 +1345,264 @@ def _snippets(
     *,
     tokens: int = SNIPPET_TOKENS,
     chars: int = SNIPPET_CHARS,
+    fts: str = schema.FTS_TABLE,
 ) -> dict[int, str]:
     if not rowids:
         return {}
-    fts = schema.FTS_TABLE
     rows = reader.conn.execute(
         f"SELECT rowid, snippet({fts}, 0, '', '', '…', {tokens}) FROM {fts} "
         f"WHERE {fts} MATCH ? AND rowid IN ({', '.join('?' for _ in rowids)})",
         [match, *rowids],
     )
     return {rowid: one_line(text, chars) for rowid, text in rows}
+
+
+def _like_clause(parts: Sequence[str | None]) -> tuple[str, list[str]]:
+    """Build a SQL WHERE clause from raw query parts (None denotes OR)."""
+    groups: list[list[str]] = [[]]
+    for p in parts:
+        if p is None:
+            if groups[-1]:
+                groups.append([])
+        else:
+            groups[-1].append(p)
+    groups = [g for g in groups if g]
+    or_clauses: list[str] = []
+    params: list[str] = []
+    for g in groups:
+        and_clauses = []
+        for term in g:
+            and_clauses.append("e.text LIKE ? ESCAPE '\\'")
+            params.append(f"%{_like_escape(term)}%")
+        or_clauses.append("(" + " AND ".join(and_clauses) + ")")
+    return "(" + " OR ".join(or_clauses) + ")", params
+
+
+def _like_snippet(text: str, terms: Sequence[str], chars: int) -> str:
+    """Extract a single-line snippet centered around the first matching term."""
+    lower = text.lower()
+    pos = -1
+    for term in terms:
+        idx = lower.find(term.lower())
+        if idx >= 0 and (pos < 0 or idx < pos):
+            pos = idx
+    if pos < 0 or len(text) <= chars:
+        return one_line(text, chars)
+    half = max(1, chars // 2)
+    start = max(0, pos - half)
+    end = min(len(text), start + chars)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return one_line(prefix + text[start:end] + suffix, chars)
+
+
+def _search_like(
+    reader: Reader,
+    parts: Sequence[str | None],
+    *,
+    scoped: _Where,
+    filters: _Where,
+    scope: Scope,
+    sort: str,
+    limit: int,
+    offset: int,
+    counting: bool,
+    count_by: str | None,
+    listing: bool,
+    list_chars: int,
+    result: SearchResult,
+    command: Any,
+    next_page: Any,
+    allow_widen: bool = True,
+) -> SearchResult:
+    """Fallback search via scoped LIKE for short (<3 char) CJK queries."""
+    terms = [p for p in parts if p is not None]
+    strict_clause, strict_params = _like_clause(parts)
+    wider_parts: list[str | None] | None = None
+    if allow_widen and len(terms) > 1 and None not in parts:
+        wider_parts = []
+        for idx, t in enumerate(terms):
+            if idx:
+                wider_parts.append(None)
+            wider_parts.append(t)
+
+    def _from_where(where: _Where, clause: str, params: list[str]) -> tuple[str, list[Any]]:
+        base = (
+            "FROM events e "
+            "JOIN sessions s ON s.source = e.source AND s.session_id = e.session_id "
+            f"WHERE {clause}{where.sql()}"
+        )
+        return base, [*params, *where.params]
+
+    clause, params = strict_clause, strict_params
+    rows: list[sqlite3.Row] = []
+    snippets: dict[int, str] = {}
+
+    if counting:
+        from_sql, qparams = _from_where(scoped, clause, params)
+        if count_by is None:
+            result.total = int(
+                reader.conn.execute(f"SELECT count(*) {from_sql}", qparams).fetchone()[0]
+            )
+        else:
+            group_by, selected, order = _COUNT_GROUPS[count_by]
+            grows = reader.conn.execute(
+                f"SELECT {selected}, count(*) AS n {from_sql} "
+                f"GROUP BY {group_by} ORDER BY {order}",
+                qparams,
+            ).fetchall()
+            groups = (
+                [SearchGroup(key=r["grp"], count=r["n"]) for r in grows]
+                if count_by != "session"
+                else [
+                    SearchGroup(
+                        key=r["grp"],
+                        count=r["n"],
+                        source=r["source"],
+                        project_name=r["project_name"],
+                        title=r["title"],
+                        latest_ts=r["latest_ts"],
+                    )
+                    for r in grows
+                ]
+            )
+            result.total = sum(g.count for g in groups)
+            result.n_groups = len(groups)
+            result.groups = groups[:limit]
+            if count_by == "session":
+                for group in result.groups:
+                    group.short_id = short_id(reader, group.key or "")
+        found = bool(result.total)
+    elif sort == SORT_RANK:
+        order_sql = (
+            f"{_WEIGHT_SQL} DESC, e.ts IS NULL, e.ts DESC, e.source, e.session_id, e.seq, e.block"
+        )
+        from_sql, qparams = _from_where(scoped, clause, params)
+        rows = reader.conn.execute(
+            f"SELECT e.rowid AS rid, e.source, e.session_id, e.seq, e.block, e.turn, "
+            f"e.kind, e.tool, e.ts, e.text, s.project_name, s.title "
+            f"{from_sql} ORDER BY {order_sql} LIMIT {SEARCH_WINDOW}",
+            qparams,
+        ).fetchall()
+        if not rows and wider_parts is not None:
+            clause, params = _like_clause(wider_parts)
+            from_sql, qparams = _from_where(scoped, clause, params)
+            rows = reader.conn.execute(
+                f"SELECT e.rowid AS rid, e.source, e.session_id, e.seq, e.block, e.turn, "
+                f"e.kind, e.tool, e.ts, e.text, s.project_name, s.title "
+                f"{from_sql} ORDER BY {order_sql} LIMIT {SEARCH_WINDOW}",
+                qparams,
+            ).fetchall()
+            result.widened = True
+        result.total_in_window = len(rows)
+        found = bool(rows)
+        rows = rows[offset : offset + limit]
+    else:
+        from_sql, qparams = _from_where(scoped, clause, params)
+        result.total = int(
+            reader.conn.execute(f"SELECT count(*) {from_sql}", qparams).fetchone()[0]
+        )
+        if not result.total and wider_parts is not None:
+            clause, params = _like_clause(wider_parts)
+            from_sql, qparams = _from_where(scoped, clause, params)
+            result.total = int(
+                reader.conn.execute(f"SELECT count(*) {from_sql}", qparams).fetchone()[0]
+            )
+            result.widened = True
+        result.total_in_window = min(result.total, SEARCH_WINDOW)
+        found = bool(result.total)
+        if found and listing:
+            cursor = reader.conn.execute(
+                f"SELECT e.rowid AS rid, e.source, e.session_id, e.seq, e.block, e.turn, "
+                f"e.kind, e.tool, e.ts, e.text, s.project_name, s.title "
+                f"{from_sql} ORDER BY {_SORT_ORDERS[sort]} LIMIT -1 OFFSET ?",
+                [*qparams, offset],
+            )
+            used = 0
+            try:
+                for r in cursor:
+                    snip = _like_snippet(r["text"], terms, LIST_SNIPPET_CHARS)
+                    cost = (
+                        _LISTED_OVERHEAD
+                        + len(short_id(reader, r["session_id"]))
+                        + len(str(r["seq"]))
+                        + 1
+                        + len(r["kind"])
+                        + min(len(r["tool"] or ""), 60)
+                        + len(snip)
+                    )
+                    if rows and used + cost > list_chars:
+                        break
+                    rows.append(r)
+                    snippets[r["rid"]] = snip
+                    used += cost
+            finally:
+                cursor.close()
+        elif found:
+            rows = reader.conn.execute(
+                f"SELECT e.rowid AS rid, e.source, e.session_id, e.seq, e.block, e.turn, "
+                f"e.kind, e.tool, e.ts, e.text, s.project_name, s.title "
+                f"{from_sql} ORDER BY {_SORT_ORDERS[sort]} LIMIT ? OFFSET ?",
+                [*qparams, limit, offset],
+            ).fetchall()
+
+    if not found and scope.project is not None:
+        other_from, other_params = _from_where(filters, strict_clause, strict_params)
+        result.other_projects_hits = int(
+            reader.conn.execute(
+                f"SELECT count(*) FROM (SELECT 1 {other_from} LIMIT {SEARCH_WINDOW})",
+                other_params,
+            ).fetchone()[0]
+        )
+        if not result.other_projects_hits and wider_parts is not None and not counting:
+            wc, wp = _like_clause(wider_parts)
+            other_from, other_params = _from_where(filters, wc, wp)
+            result.other_projects_hits = int(
+                reader.conn.execute(
+                    f"SELECT count(*) FROM (SELECT 1 {other_from} LIMIT {SEARCH_WINDOW})",
+                    other_params,
+                ).fetchone()[0]
+            )
+
+    if not listing:
+        snippets = {r["rid"]: _like_snippet(r["text"], terms, SNIPPET_CHARS) for r in rows}
+
+    result.hits = [
+        SearchHit(
+            source=r["source"],
+            session_id=r["session_id"],
+            short_id=short_id(reader, r["session_id"]),
+            seq=r["seq"],
+            block=r["block"],
+            turn=r["turn"],
+            kind=r["kind"],
+            tool=r["tool"],
+            ts=r["ts"],
+            project_name=r["project_name"],
+            title=r["title"],
+            snippet=snippets.get(r["rid"], ""),
+        )
+        for r in rows
+    ]
+    shown_to = offset + len(result.hits)
+    n_matches = result.total_in_window if result.total is None else result.total
+    if not result.hits or n_matches <= shown_to:
+        return result
+    rest = n_matches - shown_to
+    page_chars = sum(_hit_chars(hit) for hit in result.hits)
+    past_window = sort == SORT_RANK and n_matches >= SEARCH_WINDOW
+    if listing:
+        result.continuation_kind = NEXT_PAGE
+        result.continuation = next_page(shown_to)
+    elif not past_window and rest * page_chars <= REST_MAX_CHARS * len(result.hits):
+        result.continuation_kind = NEXT_REST
+        result.continuation = command(sort=sort, limit=rest, offset=shown_to)
+    else:
+        result.continuation_kind = NEXT_LIST
+        result.continuation = command(
+            sort=SORT_NEWEST if sort == SORT_NEWEST else SORT_OLDEST, listing=True
+        )
+    return result
 
 
 # --- read --------------------------------------------------------------------------------
@@ -1929,7 +2327,11 @@ def text_scan_note(conn: sqlite3.Connection, sql: str) -> str | None:
         # this long was not written by hand.
         return None
     tokens = _sql_tokens(sql)
-    if any(t.is_word("match") or (t.is_name and t.text == schema.FTS_TABLE) for t in tokens):
+    if any(
+        t.is_word("match")
+        or (t.is_name and t.text in (schema.FTS_TABLE, schema.FTS_TRIGRAM_TABLE))
+        for t in tokens
+    ):
         return None
     filters = _text_filters(tokens)
     if not filters:

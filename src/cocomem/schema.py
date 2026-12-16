@@ -21,10 +21,12 @@ from typing import Any
 from cocomem import model
 from cocomem.paths import Paths, secure_file, write_private
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 FTS_TABLE = "events_fts"
 FTS_TOKENIZE = "unicode61 remove_diacritics 2 tokenchars '_'"
+FTS_TRIGRAM_TABLE = "events_fts_trigram"
+FTS_TRIGRAM_TOKENIZE = "trigram"
 
 
 @dataclass(frozen=True)
@@ -258,12 +260,14 @@ def _drop_everything(conn: sqlite3.Connection) -> None:
     # The FTS table owns its shadow tables (events_fts_data, ...): drop it first. Triggers and
     # indexes go with their table.
     names = {name for _type, name in rows}
-    if FTS_TABLE in names:
-        conn.execute(f"DROP TABLE IF EXISTS {FTS_TABLE}")
-    shadow = FTS_TABLE + "_"
+    fts_tables = (FTS_TABLE, FTS_TRIGRAM_TABLE)
+    for fts_name in fts_tables:
+        if fts_name in names:
+            conn.execute(f"DROP TABLE IF EXISTS {fts_name}")
+    shadows = tuple(f"{name}_" for name in fts_tables)
     for kind in ("view", "table"):
         for type_, name in rows:
-            if type_ == kind and name != FTS_TABLE and not name.startswith(shadow):
+            if type_ == kind and name not in fts_tables and not name.startswith(shadows):
                 conn.execute(f'DROP {kind.upper()} IF EXISTS "{name}"')
 
 
@@ -453,9 +457,13 @@ def describe_text() -> str:
         lines.append(f"  {sql}")
         lines.append("")
     lines.append(
-        f"FULL-TEXT {FTS_TABLE}  -- FTS5 over events.text. "
+        f"FULL-TEXT {FTS_TABLE}  -- FTS5 (unicode61) over events.text. "
         f"Join: events.rowid = {FTS_TABLE}.rowid, or event_details.event_rowid = "
         f"{FTS_TABLE}.rowid. Use MATCH, bm25() and snippet()."
+    )
+    lines.append(
+        f"FULL-TEXT {FTS_TRIGRAM_TABLE}  -- FTS5 (trigram) over events.text for CJK and "
+        f"substring queries (>=3 chars). Same rowid join as {FTS_TABLE}."
     )
     lines.append("")
     lines.append("EVENT KINDS (events.kind)")

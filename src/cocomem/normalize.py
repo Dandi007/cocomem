@@ -34,6 +34,7 @@ from cocomem.model import (
     OP_EDIT,
     OP_READ,
     OP_WRITE,
+    STARTED_BY_AGENT,
     VIA_GIT,
     VIA_SHELL,
     VIA_TOOL,
@@ -423,13 +424,27 @@ def normalize(
         )
         for t in turns
     ]
+    started_by = raw.started_by
+    if (
+        started_by != STARTED_BY_AGENT
+        and turns
+        and not turns[0].typed
+        and any(
+            b.kind == KIND_TASK
+            for r in raw.records
+            if r.seq == turns[0].first_seq
+            for b in r.blocks
+        )
+    ):
+        started_by = STARTED_BY_AGENT
+
     session = SessionRow(
         source=source,
         session_id=session_id,
         agent=src.agent,
         parent_session_id=_redacted(raw.parent_session_id),
         agent_name=_redacted(raw.agent_name),
-        started_by=raw.started_by,
+        started_by=started_by,
         project_id=checkout.project_id,
         project_name=checkout.project_name,
         cwd=_redacted(raw.cwd),

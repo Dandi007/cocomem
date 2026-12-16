@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import Any, Protocol, runtime_checkable
 
-from cocomem.model import KIND_AGENT_MESSAGE, KIND_INJECTED, RawSession
+from cocomem.model import KIND_AGENT_MESSAGE, KIND_INJECTED, KIND_TASK, RawSession
 
 
 class _Reader(Protocol):
@@ -235,6 +235,10 @@ _OPEN_TAG_RE = re.compile(r"<([A-Za-z][\w-]*)(?:\s[^<>]*)?>")
 _BLANK_LINE_RE = re.compile(r"\n[ \t\r]*\n")
 _REFERENCED_SESSION_HEADER = "[Referenced session:"
 _SESSION_MESSAGE_HEADER = "[Message from session:"
+_T3_DELEGATED_HEADER = "[T3 Code: the agent in T3 thread "
+_T3_WRAPPED_DELEGATED_RE = re.compile(
+    r"<user_request>\s*\[T3 Code: the agent in T3 thread "
+)
 _INTERRUPT_NOTE = "[Request interrupted by"
 
 
@@ -304,6 +308,8 @@ def typed_text_kind(text: str, typed_kind: str) -> str:
     start = text.lstrip()
     if start.startswith(_SESSION_MESSAGE_HEADER):
         return KIND_AGENT_MESSAGE
+    if start.startswith(_T3_DELEGATED_HEADER) or _T3_WRAPPED_DELEGATED_RE.search(start):
+        return KIND_TASK
     if start.startswith(_INTERRUPT_NOTE):
         return KIND_INJECTED
     return typed_kind
