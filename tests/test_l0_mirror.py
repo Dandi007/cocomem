@@ -233,11 +233,49 @@ def test_l0_mirror_lossless_snapshots_zst_shrink_and_adapters(tmp_path: Path) ->
             check=False,
         )
         assert res_rewrite.returncode == 0, res_rewrite.stderr
+        assert mirrored_claude.read_text(encoding="utf-8") == rewritten_larger
         preserved = list((mirror_dir / "_preserved").rglob("sess1.jsonl"))
         assert len(preserved) == 1
         assert preserved[0].read_text(encoding="utf-8") == appended_text
 
-        # 5. Codex active .jsonl archived to .jsonl.zst: active mirror must not shadow .zst
+        # 4c. Same-size rewrite with IDENTICAL mtime_ns must preserve old copy AND update mirror
+        prev_st = mirrored_claude.stat()
+        rewritten_same = '{"rewritten":true,"pad":"' + ("Y" * len(appended_text)) + '"}\n'
+        assert len(rewritten_same) == len(rewritten_larger)
+        claude_file.write_text(rewritten_same, encoding="utf-8")
+        os.utime(claude_file, ns=(prev_st.st_atime_ns, prev_st.st_mtime_ns))
+        res_same = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "claude"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_same.returncode == 0, res_same.stderr
+        assert mirrored_claude.read_text(encoding="utf-8") == rewritten_same
+        preserved_texts = sorted(
+            p.read_text(encoding="utf-8") for p in (mirror_dir / "_preserved").rglob("sess1.jsonl")
+        )
+        assert rewritten_larger in preserved_texts
+
+        # 4d. Shrink (truncation) must preserve previous copy AND update mirror
+        shrunk_text = '{"short":1}\n'
+        claude_file.write_text(shrunk_text, encoding="utf-8")
+        res_shrink = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "claude"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_shrink.returncode == 0, res_shrink.stderr
+        assert mirrored_claude.read_text(encoding="utf-8") == shrunk_text
+        preserved_texts_after_shrink = [
+            p.read_text(encoding="utf-8") for p in (mirror_dir / "_preserved").rglob("sess1.jsonl")
+        ]
+        assert rewritten_same in preserved_texts_after_shrink
+
+        # 5. Codex .jsonl -> .jsonl.zst rotation in BOTH sessions/ and archived_sessions/
         codex_uuid = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
         active_rel = PurePath(f"sessions/2026/12/rollout-2026-12-16-{codex_uuid}.jsonl")
         arch_rel = PurePath(f"archived_sessions/rollout-2026-12-16-{codex_uuid}.jsonl.zst")
@@ -252,7 +290,7 @@ def test_l0_mirror_lossless_snapshots_zst_shrink_and_adapters(tmp_path: Path) ->
         assert r_c1.returncode == 0, r_c1.stderr
         assert (mirror_dir / "codex" / active_rel).is_file()
 
-        # Upstream rotates session: removes active .jsonl, writes archived .jsonl.zst
+        # 5a. Upstream moves active .jsonl -> archived .jsonl.zst
         (codex / active_rel).unlink()
         (codex / arch_rel).write_bytes(b"full-compressed-rollout")
         r_c2 = subprocess.run(
@@ -268,6 +306,36 @@ def test_l0_mirror_lossless_snapshots_zst_shrink_and_adapters(tmp_path: Path) ->
         preserved_codex = list((mirror_dir / "_preserved").rglob(f"*{codex_uuid}.jsonl"))
         assert len(preserved_codex) == 1
         assert preserved_codex[0].read_text(encoding="utf-8") == '{"line":1}\n'
+
+        # 5b. In-place compression inside archived_sessions/ (.jsonl -> .jsonl.zst)
+        codex_uuid2 = "0199aaaa-bbbb-7ccc-8ddd-ffffffffffff"
+        arch_raw = PurePath(f"archived_sessions/rollout-2026-12-16-{codex_uuid2}.jsonl")
+        arch_zst = PurePath(f"archived_sessions/rollout-2026-12-16-{codex_uuid2}.jsonl.zst")
+        (codex / arch_raw).write_text('{"archived":1}\n', encoding="utf-8")
+        r_c3 = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "codex"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_c3.returncode == 0, r_c3.stderr
+        assert (mirror_dir / "codex" / arch_raw).is_file()
+        (codex / arch_raw).unlink()
+        (codex / arch_zst).write_bytes(b"archived-compressed-rollout")
+        r_c4 = subprocess.run(
+            ["bash", str(SCRIPT), "--sources", "codex"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_c4.returncode == 0, r_c4.stderr
+        assert not (mirror_dir / "codex" / arch_raw).exists()
+        assert (mirror_dir / "codex" / arch_zst).read_bytes() == b"archived-compressed-rollout"
+        preserved_arch = list((mirror_dir / "_preserved").rglob(f"*{codex_uuid2}.jsonl"))
+        assert len(preserved_arch) == 1
+        assert preserved_arch[0].read_text(encoding="utf-8") == '{"archived":1}\n'
 
         # 6. OpenCode legacy plain-file upgrade must preserve old opencode.db before symlinking
         legacy_mirror = tmp_path / "legacy_mirror"

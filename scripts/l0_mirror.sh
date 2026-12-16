@@ -136,13 +136,12 @@ for dirpath, _dirnames, filenames in os.walk(dst_root):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 shutil.move(dst_file, target)
             continue
-        dst_st = os.stat(dst_file)
-        src_st = os.stat(src_file)
-        if dst_st.st_size == src_st.st_size and dst_st.st_mtime_ns == src_st.st_mtime_ns:
-            continue
         if not is_prefix(dst_file, src_file):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copy2(dst_file, target)
+            tmp_dst = dst_file + f".tmp.{os.getpid()}"
+            shutil.copy2(src_file, tmp_dst)
+            os.replace(tmp_dst, dst_file)
 PY
 }
 
@@ -181,18 +180,14 @@ mirror_codex() {
   for sub in sessions archived_sessions; do
     if [[ -d "${src}/${sub}" ]]; then
       local dst="${MIRROR_DIR}/codex/${sub}"
-      local move_vanished=0
-      # Move vanished active sessions/ files into _preserved/ so stale .jsonl copies
-      # never shadow newer compressed archived_sessions/*.jsonl.zst for the same UUID.
-      if [[ "$sub" == "sessions" ]]; then
-        move_vanished=1
-      fi
+      # Move vanished Codex files (in both sessions/ and archived_sessions/) into
+      # _preserved/ so stale .jsonl copies never shadow newer compressed .jsonl.zst.
       if [[ "$DRY_RUN" -eq 0 ]]; then
         if ! mkdir -p "$dst"; then
           sub_failed=$((sub_failed + 1))
           continue
         fi
-        if ! preserve_non_append_files "codex/${sub}" "${src}/${sub}" "$dst" "$move_vanished"; then
+        if ! preserve_non_append_files "codex/${sub}" "${src}/${sub}" "$dst" 1; then
           sub_failed=$((sub_failed + 1))
           continue
         fi
